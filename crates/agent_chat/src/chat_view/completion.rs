@@ -659,16 +659,19 @@ impl ChatView {
         let Some((name, _)) = agent_harness::leading_command(text) else {
             return false;
         };
-        if self.session.read(cx).kind() != AgentKind::Claude
-            || !agent_harness::claude::is_hidden_command(name)
-            || self
-                .command_items(cx)
-                .iter()
-                .any(|item| item.target == CommandTarget::Agent && item.name == name)
-        {
+        if self.session.read(cx).kind() != AgentKind::Claude {
             return false;
         }
-        match name {
+        let Some(command) = agent_harness::claude::hidden_command(name) else {
+            return false;
+        };
+        if self.command_items(cx).iter().any(|item| {
+            item.target == CommandTarget::Agent
+                && (item.name == name || item.aliases.iter().any(|alias| alias == name))
+        }) {
+            return false;
+        }
+        match command {
             "clear" => self.run_app_command(AppCommand::New, window, cx),
             "model" | "effort" | "fast" => self.run_app_command(AppCommand::Model, window, cx),
             "resume" => self.run_app_command(AppCommand::Resume, window, cx),

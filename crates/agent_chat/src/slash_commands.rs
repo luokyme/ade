@@ -152,6 +152,7 @@ pub(crate) struct CommandItem {
     pub detail: String,
     pub target: CommandTarget,
     pub is_skill: bool,
+    pub aliases: Vec<String>,
 }
 
 pub(crate) fn command_items(agent_commands: &[SlashCommand]) -> Vec<CommandItem> {
@@ -166,6 +167,7 @@ pub(crate) fn command_items(agent_commands: &[SlashCommand]) -> Vec<CommandItem>
             },
             target: CommandTarget::Agent,
             is_skill: command.is_skill,
+            aliases: command.aliases.clone(),
         })
         .collect();
     for command in AppCommand::ALL {
@@ -178,6 +180,7 @@ pub(crate) fn command_items(agent_commands: &[SlashCommand]) -> Vec<CommandItem>
             detail: command.description().to_string(),
             target: CommandTarget::App(command),
             is_skill: false,
+            aliases: Vec::new(),
         });
     }
     items
@@ -190,10 +193,19 @@ pub(crate) fn filter_commands(query: &str, items: Vec<CommandItem>) -> Vec<Comma
         .enumerate()
         .filter_map(|(index, item)| {
             let name = item.name.to_lowercase();
+            let aliases: Vec<String> = item
+                .aliases
+                .iter()
+                .map(|alias| alias.to_lowercase())
+                .collect();
             let rank = if name.starts_with(&query) {
                 0
-            } else if name.contains(&query) {
+            } else if aliases.iter().any(|alias| alias.starts_with(&query)) {
                 1
+            } else if name.contains(&query) {
+                2
+            } else if aliases.iter().any(|alias| alias.contains(&query)) {
+                3
             } else {
                 return None;
             };
@@ -262,6 +274,7 @@ mod tests {
             description: String::new(),
             input_hint: None,
             is_skill: false,
+            aliases: Vec::new(),
         }
     }
 
@@ -286,6 +299,7 @@ mod tests {
             description: "Review a pull request".into(),
             input_hint: Some("[pr number]".into()),
             is_skill: false,
+            aliases: Vec::new(),
         };
         assert_eq!(
             command_items(&[command])[0].detail,
@@ -301,5 +315,17 @@ mod tests {
             .map(|item| item.name)
             .collect();
         assert_eq!(names, ["compact", "compress", "pr-comments"]);
+    }
+
+    #[test]
+    fn aliases_find_their_command() {
+        let mut review = agent("code-review");
+        review.aliases = vec!["review".into()];
+        let items = command_items(&[agent("pr-review"), review]);
+        let names: Vec<String> = filter_commands("rev", items)
+            .into_iter()
+            .map(|item| item.name)
+            .collect();
+        assert_eq!(names, ["code-review", "pr-review"]);
     }
 }

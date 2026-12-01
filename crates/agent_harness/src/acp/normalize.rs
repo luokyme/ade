@@ -403,6 +403,7 @@ pub(super) fn commands(update: &Value) -> Vec<SlashCommand> {
                     .filter(|hint| !hint.is_empty())
                     .map(str::to_owned),
                 is_skill: false,
+                aliases: Vec::new(),
             })
         })
         .collect()
@@ -670,12 +671,14 @@ mod tests {
                         description: "Run until done.".into(),
                         input_hint: None,
                         is_skill: false,
+                        aliases: Vec::new(),
                     },
                     SlashCommand {
                         name: "plan".into(),
                         description: "Plan first.".into(),
                         input_hint: Some("task".into()),
                         is_skill: false,
+                        aliases: Vec::new(),
                     },
                 ]
             }]

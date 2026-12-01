@@ -897,6 +897,55 @@ async fn an_unreplayed_steer_releases_the_turn_end() {
     assert!(started.elapsed() >= std::time::Duration::from_secs(4));
 }
 
+async fn first_done_after_a_steer(scenario: &str) -> (DoneStatus, usize, std::time::Duration) {
+    let (controls, steer, _token) = controls("A");
+    steer
+        .send(Steer::Message(SteerMessage {
+            prompt: "a steer".into(),
+            message_id: None,
+            attachments: Vec::new(),
+            skills: Vec::new(),
+            settings: None,
+        }))
+        .await
+        .expect("steer queued");
+    let started = std::time::Instant::now();
+    let mut stream = harness()
+        .run(request(scenario), controls)
+        .await
+        .expect("run starts");
+    let mut steered = 0;
+    let status = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while let Some(event) = stream.next().await {
+            match event.expect("event") {
+                AgentEvent::Steered { .. } => steered += 1,
+                AgentEvent::Done { status, .. } => return status,
+                _ => {}
+            }
+        }
+        panic!("stream ended without Done");
+    })
+    .await
+    .expect("turn end must be released");
+    (status, steered, started.elapsed())
+}
+
+#[tokio::test]
+async fn a_started_lifecycle_confirms_a_steer_without_a_replay() {
+    let (status, steered, elapsed) = first_done_after_a_steer("scenario:lifecycle-steer").await;
+    assert_eq!(status, DoneStatus::Completed);
+    assert_eq!(steered, 1);
+    assert!(elapsed < std::time::Duration::from_secs(4), "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn a_cancelled_steer_releases_the_turn_end_at_once() {
+    let (status, steered, elapsed) = first_done_after_a_steer("scenario:cancelled-steer").await;
+    assert_eq!(status, DoneStatus::Completed);
+    assert_eq!(steered, 0);
+    assert!(elapsed < std::time::Duration::from_secs(4), "{elapsed:?}");
+}
+
 fn permission_controls(
     permission_label: &'static str,
     asked: Arc<Mutex<Vec<UserInputQuestion>>>,

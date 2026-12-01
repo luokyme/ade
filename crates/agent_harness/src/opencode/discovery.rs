@@ -222,6 +222,7 @@ pub(super) fn commands_from_wire(commands: &Value) -> Vec<SlashCommand> {
                     .to_owned(),
                 input_hint: None,
                 is_skill: false,
+                aliases: Vec::new(),
             })
         })
         .collect()

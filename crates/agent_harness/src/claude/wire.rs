@@ -10,6 +10,7 @@ pub(crate) enum Frame {
     RateLimit(RateLimitFrame),
     Result(ResultFrame),
     ControlRequest(ControlRequestFrame),
+    CommandLifecycle(CommandLifecycleFrame),
     Other,
 }
 
@@ -59,6 +60,27 @@ pub(crate) struct SystemFrame {
     pub error: Option<Value>,
     #[serde(default)]
     pub no_response: Option<Value>,
+    #[serde(default)]
+    pub commands: Option<Value>,
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    #[serde(default)]
+    pub decision_reason: Option<String>,
+    #[serde(default)]
+    pub original_model: Option<String>,
+    #[serde(default)]
+    pub fallback_model: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+/// Progress of one user message Ade sent, keyed by the uuid Ade gave it.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct CommandLifecycleFrame {
+    #[serde(default)]
+    pub command_uuid: String,
+    #[serde(default)]
+    pub state: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -173,6 +195,9 @@ pub(crate) struct ResultFrame {
     pub model_usage: std::collections::BTreeMap<String, Value>,
     #[serde(default)]
     pub subtype: String,
+    /// A `success` result still carries `is_error` when the turn ended on an API error.
+    #[serde(default)]
+    pub is_error: bool,
     #[serde(default)]
     pub result: Option<String>,
     #[serde(default)]
@@ -278,6 +303,7 @@ pub(crate) fn parse_frame(line: &str) -> Result<Frame, serde_json::Error> {
         "rate_limit_event" => Frame::RateLimit(serde_json::from_value(value)?),
         "result" => Frame::Result(serde_json::from_value(value)?),
         "control_request" => Frame::ControlRequest(serde_json::from_value(value)?),
+        "command_lifecycle" => Frame::CommandLifecycle(serde_json::from_value(value)?),
         _ => Frame::Other,
     };
     Ok(frame)
@@ -408,11 +434,13 @@ pub(crate) fn initialize_request_line(request_id: &str) -> String {
     .to_string()
 }
 
+/// `cancel_queued` drops messages still waiting in the CLI's queue, which would otherwise run
+/// after the stop; CLIs that predate it ignore the field.
 pub(crate) fn interrupt_request_line(request_id: &str) -> String {
     json!({
         "type": "control_request",
         "request_id": request_id,
-        "request": { "subtype": "interrupt" },
+        "request": { "subtype": "interrupt", "cancel_queued": true },
     })
     .to_string()
 }
@@ -485,6 +513,21 @@ mod tests {
             Frame::Other
         ));
         assert!(parse_frame("not json").is_err());
+        let lifecycle = r#"{"type":"command_lifecycle","command_uuid":"u1","state":"started","uuid":"x","session_id":"s1"}"#;
+        match parse_frame(lifecycle).expect("parses") {
+            Frame::CommandLifecycle(f) => {
+                assert_eq!(f.command_uuid, "u1");
+                assert_eq!(f.state, "started");
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn interrupts_cancel_queued_messages() {
+        let v: Value = serde_json::from_str(&interrupt_request_line("int_1")).expect("json");
+        assert_eq!(v["request"]["subtype"], "interrupt");
+        assert_eq!(v["request"]["cancel_queued"], true);
     }
 
     #[test]

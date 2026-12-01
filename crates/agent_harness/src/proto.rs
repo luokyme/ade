@@ -350,6 +350,9 @@ pub struct SlashCommand {
     pub input_hint: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_skill: bool,
+    /// Other names that run this command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 /// `old_text: None` means a new file.
@@ -500,6 +503,10 @@ pub enum AgentEvent {
         commands: Vec<SlashCommand>,
     },
     Error {
+        message: String,
+    },
+    /// Informational status from the agent that is not a failure.
+    Notice {
         message: String,
     },
     #[serde(rename_all = "camelCase")]

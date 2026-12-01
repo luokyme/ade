@@ -232,6 +232,10 @@ pub(crate) struct Normalizer {
     spawn_tool_ids: std::collections::HashSet<String>,
     assistant_message_id: String,
     pub session_id: Option<String>,
+    // Some replies, like local command output, arrive whole without any deltas.
+    streamed_text: bool,
+    // Held until the result says whether the turn failed, so a failure is reported once.
+    turn_errors: Vec<String>,
 }
 
 impl Normalizer {
@@ -246,6 +250,8 @@ impl Normalizer {
             spawn_tool_ids: std::collections::HashSet::new(),
             assistant_message_id: new_message_id(),
             session_id: None,
+            streamed_text: false,
+            turn_errors: Vec::new(),
         }
     }
 
@@ -344,6 +350,11 @@ impl Normalizer {
             }
         }
         norm
+    }
+
+    /// Errors of a turn that ended without a result.
+    pub fn take_turn_errors(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.turn_errors)
     }
 
     pub fn rotate_for_steer(&mut self) -> (String, String) {
@@ -461,6 +472,43 @@ impl Normalizer {
                     }
                     return events;
                 }
+                if f.subtype == "permission_denied" {
+                    let tool = f.tool_name.as_deref().unwrap_or_default();
+                    let message = match f.decision_reason.as_deref().map(str::trim) {
+                        Some(reason) if !reason.is_empty() => t!(
+                            "Claude Code blocked {tool}: {reason}",
+                            tool = tool,
+                            reason = reason
+                        ),
+                        _ => t!("Claude Code blocked {tool}.", tool = tool),
+                    };
+                    return vec![AgentEvent::Notice {
+                        message: message.to_string(),
+                    }];
+                }
+                if f.subtype == "model_refusal_fallback" {
+                    let (Some(original), Some(fallback)) =
+                        (f.original_model.as_deref(), f.fallback_model.as_deref())
+                    else {
+                        return Vec::new();
+                    };
+                    let message = if f.scope.as_deref() == Some("local") {
+                        t!(
+                            "{original} declined part of this work, so that part was answered by {fallback}.",
+                            original = original,
+                            fallback = fallback
+                        )
+                    } else {
+                        t!(
+                            "{original} declined this request, so Claude Code switched this chat to {fallback}.",
+                            original = original,
+                            fallback = fallback
+                        )
+                    };
+                    return vec![AgentEvent::Notice {
+                        message: message.to_string(),
+                    }];
+                }
                 if f.subtype == "api_retry" {
                     if std::mem::replace(&mut self.retry_reported, true) {
                         return Vec::new();
@@ -520,9 +568,12 @@ impl Normalizer {
                     };
                 }
                 match f.event.delta.kind.as_str() {
-                    "text_delta" => vec![AgentEvent::TextDelta {
-                        text: f.event.delta.text,
-                    }],
+                    "text_delta" => {
+                        self.streamed_text = true;
+                        vec![AgentEvent::TextDelta {
+                            text: f.event.delta.text,
+                        }]
+                    }
                     "thinking_delta" => vec![AgentEvent::ReasoningDelta {
                         text: f.event.delta.thinking,
                     }],
@@ -577,53 +628,69 @@ impl Normalizer {
                         self.spawn_tool_ids.insert(b.id.clone());
                     }
                 }
-                let mut out: Vec<AgentEvent> = f
-                    .message
-                    .blocks()
-                    .filter(|b: &ContentBlock| b.kind == "tool_use")
-                    .flat_map(|b| {
-                        let call = AgentEvent::ToolCall {
-                            id: b.id.clone(),
-                            call: decode_tool_use(&b.name, &b.input),
-                        };
-                        // The CLI never echoes a spawn's prompt on the child feed.
-                        let opening = matches!(b.name.as_str(), "Agent" | "Task")
-                            .then(|| b.input.get("prompt"))
-                            .flatten()
-                            .and_then(Value::as_str)
-                            .filter(|p| !p.trim().is_empty())
-                            .map(|prompt| {
-                                tag(
-                                    &b.id,
-                                    AgentEvent::UserMessage {
-                                        text: prompt.to_owned(),
-                                    },
-                                )
-                            });
-                        // SendMessage steers are never echoed on the child feed either.
-                        let steer = (b.name == "SendMessage")
-                            .then(|| {
-                                let to = ["to", "recipient"]
-                                    .iter()
-                                    .find_map(|k| b.input.get(*k))
-                                    .and_then(Value::as_str)?;
-                                let spawn = self.spawn_by_task_id.get(to)?;
-                                let text = ["message", "content"]
-                                    .iter()
-                                    .find_map(|k| b.input.get(*k))
-                                    .and_then(Value::as_str)
-                                    .filter(|m| !m.trim().is_empty())?;
-                                Some(tag(
-                                    spawn,
-                                    AgentEvent::UserMessage {
-                                        text: text.to_owned(),
-                                    },
-                                ))
-                            })
-                            .flatten();
-                        std::iter::once(call).chain(opening).chain(steer)
-                    })
+                // An error frame's text restates the error, which is reported on its own.
+                let unstreamed_text = (!std::mem::take(&mut self.streamed_text)
+                    && f.error.is_none())
+                .then(|| {
+                    f.message
+                        .blocks()
+                        .filter(|b| b.kind == "text" && !b.text.trim().is_empty())
+                        .map(|b| b.text)
+                        .collect::<Vec<_>>()
+                        .join("\n\n")
+                })
+                .filter(|text| !text.is_empty());
+                let mut out: Vec<AgentEvent> = unstreamed_text
+                    .map(|text| AgentEvent::TextDelta { text })
+                    .into_iter()
                     .collect();
+                out.extend(
+                    f.message
+                        .blocks()
+                        .filter(|b: &ContentBlock| b.kind == "tool_use")
+                        .flat_map(|b| {
+                            let call = AgentEvent::ToolCall {
+                                id: b.id.clone(),
+                                call: decode_tool_use(&b.name, &b.input),
+                            };
+                            // The CLI never echoes a spawn's prompt on the child feed.
+                            let opening = matches!(b.name.as_str(), "Agent" | "Task")
+                                .then(|| b.input.get("prompt"))
+                                .flatten()
+                                .and_then(Value::as_str)
+                                .filter(|p| !p.trim().is_empty())
+                                .map(|prompt| {
+                                    tag(
+                                        &b.id,
+                                        AgentEvent::UserMessage {
+                                            text: prompt.to_owned(),
+                                        },
+                                    )
+                                });
+                            // SendMessage steers are never echoed on the child feed either.
+                            let steer = (b.name == "SendMessage")
+                                .then(|| {
+                                    let to = ["to", "recipient"]
+                                        .iter()
+                                        .find_map(|k| b.input.get(*k))
+                                        .and_then(Value::as_str)?;
+                                    let spawn = self.spawn_by_task_id.get(to)?;
+                                    let text = ["message", "content"]
+                                        .iter()
+                                        .find_map(|k| b.input.get(*k))
+                                        .and_then(Value::as_str)
+                                        .filter(|m| !m.trim().is_empty())?;
+                                    Some(tag(
+                                        spawn,
+                                        AgentEvent::UserMessage {
+                                            text: text.to_owned(),
+                                        },
+                                    ))
+                                })
+                                .flatten();
+                            std::iter::once(call).chain(opening).chain(steer)
+                        }),
+                );
                 self.last_model = f.message.model.clone().or(self.last_model.take());
                 if let Some(usage) = &f.message.usage {
                     let fields = [
@@ -647,9 +714,7 @@ impl Normalizer {
                 }
                 // Failed turns often carry only this code, with no text and no result error.
                 if let Some(code) = &f.error {
-                    out.push(AgentEvent::Error {
-                        message: assistant_error_text(code),
-                    });
+                    self.turn_errors.push(assistant_error_text(code));
                 }
                 let (prev, _next) = self.rotate_for_steer();
                 out.push(AgentEvent::AssistantMessageCompleted {
@@ -749,7 +814,17 @@ impl Normalizer {
                     input_tokens: f.usage.input_tokens,
                     output_tokens: f.usage.output_tokens,
                 };
-                let done = if f.subtype == "success" {
+                let turn_errors = std::mem::take(&mut self.turn_errors);
+                let failed = f.subtype != "success" || f.is_error;
+                // Only a failed `success` restates the assistant's error as its own.
+                let errors_end_turn = f.subtype == "success" && f.is_error && !interrupted;
+                let mut out = Vec::new();
+                if !errors_end_turn {
+                    out.extend(turn_errors.iter().map(|message| AgentEvent::Error {
+                        message: message.clone(),
+                    }));
+                }
+                let done = if !failed {
                     AgentEvent::Done {
                         status: if interrupted {
                             DoneStatus::Interrupted
@@ -758,6 +833,25 @@ impl Normalizer {
                         },
                         result: f.result,
                         error: None,
+                        session_id: f.session_id,
+                    }
+                } else if f.subtype == "success" {
+                    // The result text of a failed `success` is the CLI's own account of the error.
+                    let error = if turn_errors.is_empty() {
+                        f.result
+                            .filter(|text| !text.trim().is_empty())
+                            .or_else(|| Some(result_error_text(&f.subtype).to_string()))
+                    } else {
+                        Some(turn_errors.join("\n"))
+                    };
+                    AgentEvent::Done {
+                        status: if interrupted {
+                            DoneStatus::Interrupted
+                        } else {
+                            DoneStatus::Errored
+                        },
+                        result: None,
+                        error,
                         session_id: f.session_id,
                     }
                 } else {
@@ -799,7 +893,6 @@ impl Normalizer {
                         session_id: f.session_id,
                     }
                 };
-                let mut out = Vec::new();
                 if let Some(window) = window {
                     out.push(AgentEvent::ContextUsage {
                         tokens: None,
@@ -810,7 +903,7 @@ impl Normalizer {
                 out
             }
 
-            Frame::ControlRequest(_) | Frame::Other => Vec::new(),
+            Frame::ControlRequest(_) | Frame::CommandLifecycle(_) | Frame::Other => Vec::new(),
         }
     }
 }
@@ -1606,6 +1699,136 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_failed_success_result_errors_the_turn_once() {
+        let mut norm = Normalizer::new();
+        let frame = |raw: &str| crate::claude::wire::parse_frame(raw).expect("frame parses");
+        let assistant = norm.normalize(
+            frame(
+                r#"{"type":"assistant","error":"model_not_found","message":{"model":"<synthetic>","content":[{"type":"text","text":"There's an issue with the selected model."}]}}"#,
+            ),
+            false,
+        );
+        assert!(
+            assistant
+                .iter()
+                .all(|event| matches!(event, AgentEvent::AssistantMessageCompleted { .. })),
+            "{assistant:?}"
+        );
+        let result = norm.normalize(
+            frame(
+                r#"{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","result":"There's an issue with the selected model."}"#,
+            ),
+            false,
+        );
+        assert_eq!(
+            result.last(),
+            Some(&AgentEvent::Done {
+                status: DoneStatus::Errored,
+                result: None,
+                error: Some(assistant_error_text("model_not_found")),
+                session_id: None,
+            })
+        );
+        assert!(
+            !result
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error { .. }))
+        );
+
+        let done = result_done(
+            r#"{"type":"result","subtype":"success","is_error":true,"result":"Prompt is too long"}"#,
+        );
+        assert_eq!(
+            done,
+            AgentEvent::Done {
+                status: DoneStatus::Errored,
+                result: None,
+                error: Some("Prompt is too long".into()),
+                session_id: None,
+            }
+        );
+    }
+
+    #[test]
+    fn errors_of_a_turn_that_still_succeeds_are_reported_before_it_ends() {
+        let mut norm = Normalizer::new();
+        let frame = |raw: &str| crate::claude::wire::parse_frame(raw).expect("frame parses");
+        norm.normalize(
+            frame(r#"{"type":"assistant","error":"max_output_tokens","message":{"content":[]}}"#),
+            false,
+        );
+        let result = norm.normalize(
+            frame(r#"{"type":"result","subtype":"success","is_error":false,"result":"ok"}"#),
+            false,
+        );
+        assert_eq!(
+            result.first(),
+            Some(&AgentEvent::Error {
+                message: assistant_error_text("max_output_tokens")
+            })
+        );
+        assert!(matches!(
+            result.last(),
+            Some(AgentEvent::Done {
+                status: DoneStatus::Completed,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn whole_replies_without_deltas_are_shown_once() {
+        let mut norm = Normalizer::new();
+        let frame = |raw: &str| crate::claude::wire::parse_frame(raw).expect("frame parses");
+        let local = norm.normalize(
+            frame(
+                r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"No goal set. Usage: `/goal <condition>`"}]}}"#,
+            ),
+            false,
+        );
+        assert_eq!(
+            local.first(),
+            Some(&AgentEvent::TextDelta {
+                text: "No goal set. Usage: `/goal <condition>`".into()
+            })
+        );
+        norm.normalize(
+            frame(
+                r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"}}}"#,
+            ),
+            false,
+        );
+        let streamed = norm.normalize(
+            frame(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hello"}]}}"#),
+            false,
+        );
+        assert!(
+            !streamed
+                .iter()
+                .any(|event| matches!(event, AgentEvent::TextDelta { .. })),
+            "{streamed:?}"
+        );
+    }
+
+    #[test]
+    fn automatic_denials_and_refusal_fallbacks_are_noticed() {
+        let denied = normalize_one(
+            r#"{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"t1","decision_reason_type":"classifier","decision_reason":"Deletes files outside the project","message":"denied"}"#,
+        );
+        let [AgentEvent::Notice { message }] = denied.as_slice() else {
+            panic!("expected a notice, got {denied:?}");
+        };
+        assert!(message.contains("Bash") && message.contains("Deletes files outside the project"));
+        let fallback = normalize_one(
+            r#"{"type":"system","subtype":"model_refusal_fallback","trigger":"refusal","direction":"retry","scope":"session","original_model":"claude-a","fallback_model":"claude-b","request_id":null}"#,
+        );
+        let [AgentEvent::Notice { message }] = fallback.as_slice() else {
+            panic!("expected a notice, got {fallback:?}");
+        };
+        assert!(message.contains("claude-a") && message.contains("claude-b"));
     }
 }
 

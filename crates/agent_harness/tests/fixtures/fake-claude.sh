@@ -250,6 +250,28 @@ case "$first" in
   exec sleep 30
   ;;
 
+*scenario:lifecycle-steer*)
+  # CLI 2.1.333 reports each sent message's progress by the uuid it was sent with.
+  emit '{"type":"system","subtype":"init","model":"claude-fable-5","tools":[],"cwd":"/tmp","session_id":"sess-life"}'
+  read -r steer || exit 1
+  steer_uuid=$(printf '%s\n' "$steer" | sed 's/.*"uuid":"\([^"]*\)".*/\1/')
+  emit "{\"type\":\"command_lifecycle\",\"command_uuid\":\"$steer_uuid\",\"state\":\"queued\"}"
+  emit "{\"type\":\"command_lifecycle\",\"command_uuid\":\"$steer_uuid\",\"state\":\"started\"}"
+  emit '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"taken"}}}'
+  emit '{"type":"result","subtype":"success","result":"taken","errors":[],"usage":{"input_tokens":1,"output_tokens":1},"session_id":"sess-life"}'
+  exec sleep 30
+  ;;
+
+*scenario:cancelled-steer*)
+  emit '{"type":"system","subtype":"init","model":"claude-fable-5","tools":[],"cwd":"/tmp","session_id":"sess-cancel"}'
+  read -r steer || exit 1
+  steer_uuid=$(printf '%s\n' "$steer" | sed 's/.*"uuid":"\([^"]*\)".*/\1/')
+  emit "{\"type\":\"command_lifecycle\",\"command_uuid\":\"$steer_uuid\",\"state\":\"queued\"}"
+  emit '{"type":"result","subtype":"success","result":"first","errors":[],"usage":{"input_tokens":1,"output_tokens":1},"session_id":"sess-cancel"}'
+  emit "{\"type\":\"command_lifecycle\",\"command_uuid\":\"$steer_uuid\",\"state\":\"cancelled\"}"
+  exec sleep 30
+  ;;
+
 *scenario:drop*)
   uuid=$(printf '%s\n' "$first" | sed 's/.*"uuid":"\([^"]*\)".*/\1/')
   resumed="fresh"

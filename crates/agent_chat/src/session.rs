@@ -2352,6 +2352,7 @@ impl AgentSession {
                 self.native_fork_errors.push(message);
             }
             AgentEvent::Error { message } => self.push_notice(message, true, cx),
+            AgentEvent::Notice { message } => self.push_notice(message, false, cx),
             AgentEvent::Done {
                 status: DoneStatus::Errored,
                 error,
@@ -2568,6 +2569,7 @@ impl AgentSession {
                 diff,
             } => transcript.finish_tool(&id, is_error, output, diff),
             AgentEvent::Error { message } => transcript.push_notice(message, true),
+            AgentEvent::Notice { message } => transcript.push_notice(message, false),
             AgentEvent::Done { status, error, .. } => {
                 transcript.cancel_running_tools();
                 transcript.text_block_open = false;
@@ -2613,6 +2615,7 @@ impl AgentSession {
                     diff,
                 } => transcript.finish_tool(&id, is_error, output, diff),
                 AgentEvent::Error { message } => transcript.push_notice(message, true),
+                AgentEvent::Notice { message } => transcript.push_notice(message, false),
                 AgentEvent::Subagent {
                     parent_tool_use_id,
                     event,

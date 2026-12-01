@@ -19,14 +19,27 @@ pub(crate) fn supports_xhigh(model: &str) -> bool {
         model,
         &[
             "fable-5", "opus-4-7", "opus-4-8", "opus-4-9", "opus-5", "opus-6", "opus-7", "opus-8",
-            "opus-9", "sonnet-5", "sonnet-6", "sonnet-7", "sonnet-8", "sonnet-9",
+            "opus-9", "sonnet-5", "sonnet-6", "sonnet-7", "sonnet-8", "sonnet-9", "haiku-5",
+            "haiku-6", "haiku-7", "haiku-8", "haiku-9",
         ],
     )
+}
+
+/// The CLI reports each model's effort levels; names only decide for models it didn't report.
+fn model_supports_xhigh(model: &str, discovered: Option<&[Model]>) -> bool {
+    let (base, _) = split_context_size(model);
+    match discovered.and_then(|models| models.iter().find(|candidate| candidate.id == base)) {
+        Some(known) if !known.reasoning_levels.is_empty() => {
+            known.reasoning_levels.contains(&ReasoningLevel::XHigh)
+        }
+        _ => supports_xhigh(model),
+    }
 }
 
 pub(crate) fn to_effort(
     reasoning: Option<ReasoningLevel>,
     model: Option<&str>,
+    discovered: Option<&[Model]>,
 ) -> Option<&'static str> {
     let base = match reasoning? {
         ReasoningLevel::Ultrathink => return None,
@@ -36,7 +49,7 @@ pub(crate) fn to_effort(
         ReasoningLevel::XHigh | ReasoningLevel::Ultracode => "xhigh",
         ReasoningLevel::Max | ReasoningLevel::Ultra => "max",
     };
-    if base == "xhigh" && !model.is_some_and(supports_xhigh) {
+    if base == "xhigh" && !model.is_some_and(|model| model_supports_xhigh(model, discovered)) {
         return Some("max");
     }
     Some(base)
@@ -257,12 +270,20 @@ pub(super) fn with_discovered_models(
         if ladder.contains(&ReasoningLevel::XHigh) {
             ladder.extend([ReasoningLevel::Ultracode, ReasoningLevel::Ultrathink]);
         }
+        let fast_mode = entry
+            .get("supportsFastMode")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
         ordered.push(Model {
             id: id.into(),
             label: text("displayName").unwrap_or(id).into(),
             description: text("description").map(str::to_owned),
             reasoning_levels: ladder,
-            options: vec![],
+            options: if fast_mode {
+                vec![toggle("fastMode", &i18n::t!("Fast Mode"))]
+            } else {
+                vec![]
+            },
         });
     }
     if !valid {
@@ -389,9 +410,16 @@ pub(crate) fn model_argument(
 pub fn static_models() -> Vec<Model> {
     vec![
         model(
+            "claude-fable-5-2",
+            "Fable 5.2",
+            "Most capable for your hardest and longest-running tasks",
+            FULL_LADDER,
+            vec![context_window(), toggle("fastMode", &i18n::t!("Fast Mode"))],
+        ),
+        model(
             "claude-fable-5-1",
             "Fable 5.1",
-            "Most intelligent model for building agents",
+            "Previous generation Fable",
             FULL_LADDER,
             vec![context_window()],
         ),
@@ -424,11 +452,25 @@ pub fn static_models() -> Vec<Model> {
             vec![toggle("fastMode", &i18n::t!("Fast Mode"))],
         ),
         model(
+            "claude-sonnet-5-5",
+            "Sonnet 5.5",
+            "Efficient for routine tasks",
+            FULL_LADDER,
+            vec![],
+        ),
+        model(
             "claude-sonnet-5",
             "Sonnet 5",
-            "Balanced speed and intelligence",
+            "Previous generation Sonnet",
             XHIGH_LADDER,
             vec![context_window()],
+        ),
+        model(
+            "claude-haiku-5-5",
+            "Haiku 5.5",
+            "Fastest for quick answers",
+            FULL_LADDER,
+            vec![],
         ),
         model(
             "claude-haiku-4-5",
@@ -446,25 +488,39 @@ mod tests {
 
     #[test]
     fn effort_maps_special_modes() {
-        assert_eq!(to_effort(None, None), None);
-        assert_eq!(to_effort(Some(ReasoningLevel::Ultrathink), None), None);
+        assert_eq!(to_effort(None, None, None), None);
         assert_eq!(
-            to_effort(Some(ReasoningLevel::Minimal), Some("claude-fable-5")),
+            to_effort(Some(ReasoningLevel::Ultrathink), None, None),
+            None
+        );
+        assert_eq!(
+            to_effort(Some(ReasoningLevel::Minimal), Some("claude-fable-5"), None),
             Some("low")
         );
         assert_eq!(
-            to_effort(Some(ReasoningLevel::Ultra), Some("claude-fable-5")),
+            to_effort(Some(ReasoningLevel::Ultra), Some("claude-fable-5"), None),
             Some("max")
         );
         assert_eq!(
-            to_effort(Some(ReasoningLevel::Ultracode), Some("claude-fable-5")),
+            to_effort(
+                Some(ReasoningLevel::Ultracode),
+                Some("claude-fable-5"),
+                None
+            ),
             Some("xhigh")
         );
         assert_eq!(
-            to_effort(Some(ReasoningLevel::XHigh), Some("claude-opus-4-5")),
+            to_effort(Some(ReasoningLevel::XHigh), Some("claude-opus-4-5"), None),
             Some("max")
         );
-        assert_eq!(to_effort(Some(ReasoningLevel::XHigh), None), Some("max"));
+        assert_eq!(
+            to_effort(Some(ReasoningLevel::XHigh), None, None),
+            Some("max")
+        );
+        assert_eq!(
+            to_effort(Some(ReasoningLevel::XHigh), Some("claude-haiku-5-5"), None),
+            Some("xhigh")
+        );
     }
 
     #[test]
@@ -502,6 +558,46 @@ mod tests {
         assert_eq!(
             selected.map(|model| model.id.as_str()),
             Some("claude-opus-5-5")
+        );
+    }
+
+    #[test]
+    fn discovery_reports_fast_mode_and_effort_levels() {
+        let response = serde_json::json!({"response": {"models": [
+            {"value": "claude-new-7[1m]", "resolvedModel": "claude-new-7", "displayName": "New",
+             "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"], "supportsFastMode": true},
+            {"value": "claude-small-7", "resolvedModel": "claude-small-7", "displayName": "Small",
+             "supportedEffortLevels": ["low", "medium", "high", "max"]}
+        ]}});
+        let models = with_discovered_models(Vec::new(), &response).unwrap();
+        let new = &models[0];
+        assert!(new.options.iter().any(|option| option.id == "fastMode"));
+        assert!(
+            new.options
+                .iter()
+                .any(|option| option.id == CONTEXT_WINDOW_OPTION)
+        );
+        assert!(
+            !models[1]
+                .options
+                .iter()
+                .any(|option| option.id == "fastMode")
+        );
+        assert_eq!(
+            to_effort(
+                Some(ReasoningLevel::XHigh),
+                Some("claude-new-7[1m]"),
+                Some(&models)
+            ),
+            Some("xhigh")
+        );
+        assert_eq!(
+            to_effort(
+                Some(ReasoningLevel::XHigh),
+                Some("claude-small-7"),
+                Some(&models)
+            ),
+            Some("max")
         );
     }
 

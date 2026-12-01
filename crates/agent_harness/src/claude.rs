@@ -187,7 +187,7 @@ impl ClaudeHarness {
                 discovered,
             ));
         }
-        if let Some(effort) = to_effort(request.reasoning, request.model.as_deref()) {
+        if let Some(effort) = to_effort(request.reasoning, request.model.as_deref(), discovered) {
             cmd.args(["--effort", effort]);
         }
         cmd.args(permission_args(request.permission));
@@ -384,8 +384,33 @@ const HIDDEN_COMMANDS: &[&str] = &[
     "workflow-launch-exec",
 ];
 
+// The CLI leaves hidden commands out of Ade's list, so their aliases can't be learned from it.
+const HIDDEN_COMMAND_ALIASES: &[(&str, &str)] = &[
+    ("cost", "usage"),
+    ("name", "rename"),
+    ("new", "clear"),
+    ("peers", "list-agents"),
+    ("reset", "clear"),
+    ("settings", "config"),
+    ("stats", "usage"),
+];
+
 pub fn is_hidden_command(name: &str) -> bool {
-    HIDDEN_COMMANDS.contains(&name)
+    hidden_command(name).is_some()
+}
+
+/// The hidden command that `name` runs, resolving aliases.
+pub fn hidden_command(name: &str) -> Option<&'static str> {
+    HIDDEN_COMMAND_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == name)
+        .map(|(_, command)| *command)
+        .or_else(|| {
+            HIDDEN_COMMANDS
+                .iter()
+                .find(|command| **command == name)
+                .copied()
+        })
 }
 
 fn claude_config_dir() -> PathBuf {
@@ -509,43 +534,68 @@ fn with_skills(prompt: &str, skills: &[SkillRef]) -> String {
     format!("{prompt}{SKILLS_NOTE}{list}.")
 }
 
-fn parse_initialize_commands(response: &Value) -> Vec<SlashCommand> {
+struct ListedCommand {
+    command: SlashCommand,
+    /// Absent for user, project, plugin and MCP commands, and on every row from older CLIs.
+    builtin: bool,
+}
+
+fn initialize_commands(response: &Value) -> Vec<Value> {
     response
         .pointer("/response/commands")
         .and_then(Value::as_array)
-        .map(|commands| commands.as_slice())
+        .cloned()
         .unwrap_or_default()
+}
+
+fn parse_commands(commands: &[Value]) -> Vec<ListedCommand> {
+    commands
         .iter()
-        .filter_map(|command| {
-            let name = command.get("name").and_then(Value::as_str)?.trim();
+        .filter_map(|entry| {
+            let name = entry.get("name").and_then(Value::as_str)?.trim();
             if name.is_empty() {
                 return None;
             }
-            Some(SlashCommand {
+            let aliases = entry
+                .get("aliases")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|alias| !alias.is_empty() && *alias != name)
+                .map(str::to_owned)
+                .collect();
+            let command = SlashCommand {
                 name: name.to_owned(),
-                description: command
+                description: entry
                     .get("description")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned(),
-                input_hint: command
+                input_hint: entry
                     .get("argumentHint")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|hint| !hint.is_empty())
                     .map(str::to_owned),
                 is_skill: false,
+                aliases,
+            };
+            Some(ListedCommand {
+                command,
+                builtin: entry.get("builtin").and_then(Value::as_bool) == Some(true),
             })
         })
         .collect()
 }
 
 async fn listed_commands(
-    initialize_response: &Value,
+    commands: Vec<Value>,
     project: PathBuf,
     config_dir: PathBuf,
 ) -> Result<Vec<SlashCommand>, HarnessError> {
-    let mut commands = parse_initialize_commands(initialize_response);
+    let listed = parse_commands(&commands);
     let (defined, skills) = tokio::task::spawn_blocking(move || {
         (
             defined_command_names(&project, &config_dir),
@@ -554,11 +604,23 @@ async fn listed_commands(
     })
     .await
     .map_err(|error| HarnessError::Protocol(error.to_string()))?;
-    commands.retain(|command| !is_hidden_command(&command.name) || defined.contains(&command.name));
-    for command in &mut commands {
-        command.is_skill = skills.contains(&command.name);
-    }
-    Ok(commands)
+    let marked = listed.iter().any(|listed| listed.builtin);
+    Ok(listed
+        .into_iter()
+        .filter(|listed| {
+            let hidden = HIDDEN_COMMANDS.contains(&listed.command.name.as_str());
+            if marked {
+                !(hidden && listed.builtin)
+            } else {
+                // Older CLIs don't mark their own commands, so a same-named file on disk decides.
+                !hidden || defined.contains(&listed.command.name)
+            }
+        })
+        .map(|listed| SlashCommand {
+            is_skill: skills.contains(&listed.command.name),
+            ..listed.command
+        })
+        .collect())
 }
 
 #[async_trait]
@@ -588,11 +650,16 @@ impl Harness for ClaudeHarness {
         true
     }
     fn applies_settings_live(&self, before: &TurnSettings, after: &TurnSettings) -> bool {
+        let discovered = self.models_cache.peek();
         let launch_only = |settings: &TurnSettings| {
             let mut options = settings.model_options.clone();
             options.remove(catalog::CONTEXT_WINDOW_OPTION);
             (
-                to_effort(settings.reasoning, settings.model.as_deref()),
+                to_effort(
+                    settings.reasoning,
+                    settings.model.as_deref(),
+                    discovered.as_deref(),
+                ),
                 settings.reasoning == Some(ReasoningLevel::Ultracode),
                 options,
             )
@@ -631,7 +698,12 @@ impl Harness for ClaudeHarness {
     }
     async fn commands(&self, cwd: &std::path::Path) -> Result<Vec<SlashCommand>, HarnessError> {
         let response = self.probe_initialize(Some(cwd)).await?;
-        listed_commands(&response, cwd.to_owned(), self.config_dir()).await
+        listed_commands(
+            initialize_commands(&response),
+            cwd.to_owned(),
+            self.config_dir(),
+        )
+        .await
     }
 
     async fn external_sessions(
@@ -965,17 +1037,13 @@ fn starts_parent_turn(frame: &Frame) -> bool {
 }
 
 fn report_commands(
-    initialize_response: Value,
+    commands: Vec<Value>,
     project: PathBuf,
     config_dir: PathBuf,
     event_tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
 ) {
-    if initialize_response.get("subtype").and_then(Value::as_str) == Some("error") {
-        log::debug!("claude did not list its commands: {initialize_response}");
-        return;
-    }
     tokio::spawn(async move {
-        match listed_commands(&initialize_response, project, config_dir).await {
+        match listed_commands(commands, project, config_dir).await {
             Ok(commands) => {
                 if event_tx
                     .send(Ok(AgentEvent::AvailableCommands { commands }))
@@ -1026,7 +1094,7 @@ async fn run_session(session: Session) {
         mut reasoning,
         mut model_argument,
         discovered,
-        mut commands_scan,
+        commands_scan,
         interrupt_grace,
         kill_grace,
         stderr_tail,
@@ -1063,6 +1131,7 @@ async fn run_session(session: Session) {
     let mut stop_kill_starts_at = None;
     let mut model_switched = false;
     let mut request_tasks: Vec<tokio::task::AbortHandle> = Vec::new();
+    let mut awaiting_initialize = commands_scan.is_some();
 
     'main: loop {
         tokio::select! {
@@ -1091,11 +1160,14 @@ async fn run_session(session: Session) {
                         if event_tx.send(Ok(AgentEvent::Error { message })).await.is_err() { break 'main; }
                         continue;
                     }
-                    if commands_scan.is_some()
+                    if awaiting_initialize
                         && let Some(response) = wire::control_response_to(line, RUN_INITIALIZE_REQUEST)
                     {
-                        if let Some((project, config_dir)) = commands_scan.take() {
-                            report_commands(response, project, config_dir, event_tx.clone());
+                        awaiting_initialize = false;
+                        if response.get("subtype").and_then(Value::as_str) == Some("error") {
+                            log::debug!("claude did not list its commands: {response}");
+                        } else if let Some((project, config_dir)) = commands_scan.clone() {
+                            report_commands(initialize_commands(&response), project, config_dir, event_tx.clone());
                         }
                         continue;
                     }
@@ -1115,6 +1187,46 @@ async fn run_session(session: Session) {
                     if let Frame::ControlRequest(req) = frame {
                         request_tasks.retain(|task| !task.is_finished());
                         request_tasks.extend(handle_control_request(req, skip_prompts, &request_input, &stdin_tx));
+                        continue;
+                    }
+                    if let Frame::System(system) = &frame
+                        && system.subtype == "commands_changed"
+                    {
+                        if let (Some((project, config_dir)), Some(Value::Array(commands))) =
+                            (commands_scan.clone(), system.commands.clone())
+                        {
+                            report_commands(commands, project, config_dir, event_tx.clone());
+                        }
+                        continue;
+                    }
+                    if let Frame::CommandLifecycle(lifecycle) = &frame {
+                        match lifecycle.state.as_str() {
+                            // A steer can be taken into the running turn without a replay.
+                            "started" | "completed" => {
+                                if let Some(at) = pending_steers.iter().position(|id| *id == lifecycle.command_uuid) {
+                                    for _ in 0..=at {
+                                        pending_steers.pop_front();
+                                        let (prev, next) = norm.rotate_for_steer();
+                                        if event_tx.send(Ok(AgentEvent::Steered {
+                                            assistant_message_id: Some(prev), next_assistant_message_id: Some(next),
+                                        })).await.is_err() { break 'main; }
+                                    }
+                                }
+                            }
+                            "cancelled" => {
+                                pending_steers.retain(|id| *id != lifecycle.command_uuid);
+                                unrecorded_prompts.remove(&lifecycle.command_uuid);
+                                // Nothing is left to start another turn, so the held end is final.
+                                if pending_steers.is_empty() && held_done.is_some() && !turn_resumed_after_held_done {
+                                    if !release_held_done(&mut held_done, &mut pending_steers, &mut norm, &event_tx).await {
+                                        break 'main;
+                                    }
+                                    any_done = true;
+                                    turn_running = false;
+                                }
+                            }
+                            _ => {}
+                        }
                         continue;
                     }
                     if starts_parent_turn(&frame) {
@@ -1321,6 +1433,16 @@ async fn run_session(session: Session) {
 
     let interrupted = interrupted || stopping_turn;
     if !event_tx.is_closed() {
+        for message in norm.take_turn_errors() {
+            if event_tx
+                .send(Ok(AgentEvent::Error { message }))
+                .await
+                .is_err()
+            {
+                log::debug!("claude run consumer gone before a turn error was delivered");
+                break;
+            }
+        }
         if interrupted && !done_after_interrupt {
             if event_tx
                 .send(Ok(AgentEvent::Done {
@@ -1600,8 +1722,9 @@ fn updated_input_with_answers(
             .find(|a| a.question_id == q.id)
             .map(|a| a.labels.clone())
             .unwrap_or_default();
+        // The tool's schema takes one string per question; the CLI joins multiple choices too.
         let value = if q.multi_select {
-            Value::Array(labels.into_iter().map(Value::String).collect())
+            Value::String(labels.join(", "))
         } else {
             Value::String(labels.into_iter().next().unwrap_or_default())
         };
@@ -2006,6 +2129,62 @@ mod tests {
         let updated = updated_input_with_answers(&input, &qs, &answers);
         assert_eq!(updated["answers"]["Pick one"], json!("B"));
         assert!(updated["questions"].is_array());
+    }
+
+    #[test]
+    fn multi_select_answers_are_one_string() {
+        let input = json!({"questions": [{"header": "H", "question": "Pick many", "multiSelect": true, "options": [{"label": "A"}, {"label": "B"}, {"label": "C"}]}]});
+        let qs = parse_questions(&input);
+        let answers = vec![UserInputAnswer {
+            question_id: qs[0].id.clone(),
+            labels: vec!["A".into(), "C".into()],
+        }];
+        let updated = updated_input_with_answers(&input, &qs, &answers);
+        assert_eq!(updated["answers"]["Pick many"], json!("A, C"));
+    }
+
+    #[test]
+    fn hidden_commands_resolve_their_aliases() {
+        assert_eq!(hidden_command("reset"), Some("clear"));
+        assert_eq!(hidden_command("settings"), Some("config"));
+        assert_eq!(hidden_command("usage"), Some("usage"));
+        assert_eq!(hidden_command("review"), None);
+        assert!(is_hidden_command("stats"));
+    }
+
+    #[tokio::test]
+    async fn builtin_markers_and_aliases_shape_the_command_list() {
+        let project = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let commands = vec![
+            json!({"name": "code-review", "description": "Review", "argumentHint": "", "aliases": ["review"], "builtin": true}),
+            json!({"name": "usage", "description": "Plan usage", "argumentHint": "", "aliases": ["cost", "stats"], "builtin": true}),
+            json!({"name": "context", "description": "My own context command", "argumentHint": ""}),
+        ];
+        let listed = listed_commands(
+            commands,
+            project.path().to_owned(),
+            config.path().to_owned(),
+        )
+        .await
+        .unwrap();
+        let names: Vec<&str> = listed.iter().map(|command| command.name.as_str()).collect();
+        assert_eq!(names, ["code-review", "context"]);
+        assert_eq!(listed[0].aliases, ["review"]);
+
+        let unmarked = vec![
+            json!({"name": "review", "description": "Review", "argumentHint": ""}),
+            json!({"name": "context", "description": "Context usage", "argumentHint": ""}),
+        ];
+        let listed = listed_commands(
+            unmarked,
+            project.path().to_owned(),
+            config.path().to_owned(),
+        )
+        .await
+        .unwrap();
+        let names: Vec<&str> = listed.iter().map(|command| command.name.as_str()).collect();
+        assert_eq!(names, ["review"]);
     }
 
     #[test]

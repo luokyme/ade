@@ -556,6 +556,7 @@ impl Harness for CodexHarness {
                 description: t!("Compact this conversation's context").to_string(),
                 input_hint: None,
                 is_skill: false,
+                aliases: Vec::new(),
             },
             SlashCommand {
                 name: "review".into(),
@@ -563,6 +564,7 @@ impl Harness for CodexHarness {
                     .to_string(),
                 input_hint: Some(t!("optional instructions").to_string()),
                 is_skill: false,
+                aliases: Vec::new(),
             },
         ])
     }
