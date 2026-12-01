@@ -39,17 +39,6 @@ pub struct PlanUsage {
     pub plan_label: Option<String>,
 }
 
-impl PlanUsage {
-    /// The most-used window.
-    pub fn used_fraction(&self) -> Option<f32> {
-        let now = Utc::now();
-        self.windows
-            .iter()
-            .map(|window| window.current_fraction(now))
-            .reduce(f32::max)
-    }
-}
-
 pub struct UsageRequest {
     pub url: &'static str,
     pub headers: Vec<(&'static str, String)>,
@@ -366,7 +355,6 @@ mod tests {
         assert!((usage.windows[0].used_fraction - 0.42).abs() < 1e-6);
         assert!(usage.windows[0].resets_at.is_some());
         assert_eq!(usage.windows[1].label, "Week");
-        assert!((usage.used_fraction().unwrap() - 0.42).abs() < 1e-6);
     }
 
     #[test]
@@ -381,11 +369,6 @@ mod tests {
         let pending = window(Some(now + chrono::Duration::hours(1)));
         assert_eq!(reset.current_fraction(now), 0.0);
         assert!((pending.current_fraction(now) - 0.6).abs() < 1e-6);
-        let usage = PlanUsage {
-            windows: vec![reset, window(None)],
-            plan_label: None,
-        };
-        assert!((usage.used_fraction().unwrap() - 0.6).abs() < 1e-6);
     }
 
     #[test]
@@ -401,7 +384,7 @@ mod tests {
         assert_eq!(usage.plan_label.as_deref(), Some("ChatGPT Plus"));
         assert_eq!(usage.windows[0].label, "Session");
         assert_eq!(usage.windows[1].label, "Week");
-        assert!((usage.used_fraction().unwrap() - 0.8).abs() < 1e-6);
+        assert!((usage.windows[1].used_fraction - 0.8).abs() < 1e-6);
         assert_eq!(codex_window_label(2_592_000), "Month");
     }
 

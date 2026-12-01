@@ -396,12 +396,11 @@ impl ChatView {
         let context_fraction = context
             .and_then(|context| context.fraction())
             .map(|fraction| fraction as f32);
-        let usage_fraction = self
+        let plan_usage = self
             .store
             .read(cx)
             .plan_usage(kind)
-            .and_then(|state| state.usage.as_ref())
-            .and_then(|usage| usage.used_fraction());
+            .and_then(|state| state.usage.as_ref());
         let store = self.store.clone();
         let ring_hover = ink(0.05, cx);
         h_flex()
@@ -430,7 +429,7 @@ impl ChatView {
                                 Chip::new(
                                     "agent-plan-usage-chip",
                                     6.,
-                                    usage_chip(usage_fraction, cx),
+                                    usage_chip(plan_usage, cx),
                                 )
                                 .hover_background(ring_hover),
                             )

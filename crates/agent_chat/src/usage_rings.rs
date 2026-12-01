@@ -3,7 +3,7 @@ use crate::{
     chat_style::{accent, hairline, popover_card, selected_row, text_faint, ui, wash},
     session::{AgentStore, ContextSnapshot},
 };
-use agent_harness::usage::UsageWindow;
+use agent_harness::usage::{PlanUsage, UsageWindow};
 use gpui::{
     AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
     FontWeight, Hsla, IntoElement, ParentElement, PathBuilder, Render, SharedString, Styled,
@@ -120,14 +120,35 @@ fn usage_text_color(level: UsageLevel, cx: &App) -> Hsla {
     }
 }
 
-pub(crate) fn usage_chip(fraction: Option<f32>, cx: &App) -> gpui::Div {
-    let level = fraction.map(usage_level);
-    let arc = usage_color(level.unwrap_or(UsageLevel::Normal), cx);
-    let text = match level {
-        Some(level) => usage_text_color(level, cx),
-        None => text_faint(cx),
-    };
-    ring_chip_content(fraction, arc, text, cx)
+/// One ring per quota window, so the session limit and the weekly limit read separately.
+pub(crate) fn usage_chip(usage: Option<&PlanUsage>, cx: &App) -> gpui::Div {
+    let windows = usage.map(|usage| usage.windows.as_slice()).unwrap_or_default();
+    if windows.is_empty() {
+        let faint = text_faint(cx);
+        return ring_chip_content(None, usage_color(UsageLevel::Normal, cx), faint, cx);
+    }
+    let now = chrono::Utc::now();
+    h_flex().children(windows.iter().map(|window| {
+        let fraction = window.current_fraction(now);
+        let level = usage_level(fraction);
+        h_flex()
+            .pl(px(6.0))
+            .text_size(px(11.0))
+            .child(
+                div()
+                    .text_color(text_faint(cx))
+                    .child(SharedString::from(window.label.clone())),
+            )
+            .child(
+                ring_chip_content(
+                    Some(fraction),
+                    usage_color(level, cx),
+                    usage_text_color(level, cx),
+                    cx,
+                )
+                .pl(px(4.0)),
+            )
+    }))
 }
 
 fn with_separators(count: u64) -> String {
