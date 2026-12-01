@@ -11,7 +11,10 @@ pub use darwin::{Child, Command, Stdio};
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000_u32;
 
-pub use gpui_util::new_std_command;
+pub use gpui_util::{
+    APPLICATION_TIMEZONE_ENV, ISOLATE_TIMEZONE_ENV, is_application_timezone_isolated,
+    new_std_command, remove_application_timezone,
+};
 
 pub fn new_command(program: impl AsRef<OsStr>) -> Command {
     Command::new(program)

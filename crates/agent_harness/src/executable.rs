@@ -215,6 +215,7 @@ fn probe_version(path: &Path, key: VersionKey, alias: String) -> Option<semver::
         use std::io::Read;
         use std::process::{Command, Stdio};
         let mut command = Command::new(path);
+        gpui_util::remove_application_timezone(&mut command);
         command
             .current_dir(scratch_dir())
             .arg("--version")

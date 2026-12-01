@@ -362,6 +362,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "futures",
+ "gpui_util",
  "i18n",
  "indexmap",
  "libc",

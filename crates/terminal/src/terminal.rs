@@ -1122,6 +1122,10 @@ impl TerminalBuilder {
             // the behavior of standalone terminal emulators like iTerm2/Kitty/Alacritty.
             env.remove("SHLVL");
 
+            if util::command::is_application_timezone_isolated() {
+                env.remove(util::command::ISOLATE_TIMEZONE_ENV);
+            }
+
             // If the parent environment doesn't have a locale set
             // (As is the case when launched from a .app on MacOS),
             // and the Project doesn't have a locale set, then
@@ -1249,12 +1253,26 @@ impl TerminalBuilder {
                 };
                 (TerminalType::DisplayOnly, Some(subprocess))
             } else {
-                let alacritty_shell = shell_params.as_ref().map(|params| {
+                let mut alacritty_shell = shell_params.as_ref().map(|params| {
                     (
                         params.program.clone(),
                         params.args.clone().unwrap_or_default(),
                     )
                 });
+                if util::command::is_application_timezone_isolated() {
+                    let (program, args) = alacritty_shell
+                        .unwrap_or_else(|| (util::shell::get_system_shell(), Vec::new()));
+                    // The PTY API can set, but cannot unset, inherited environment variables.
+                    let mut env_args = Vec::new();
+                    for name in util::command::APPLICATION_TIMEZONE_ENV {
+                        if !env.contains_key(name) {
+                            env_args.extend(["-u".to_string(), name.to_string()]);
+                        }
+                    }
+                    env_args.extend(["--".to_string(), program]);
+                    env_args.extend(args);
+                    alacritty_shell = Some(("env".to_string(), env_args));
+                }
                 let pty_options = pty_options(
                     alacritty_shell,
                     working_directory.clone(),
@@ -3368,6 +3386,7 @@ fn spawn_task_subprocess(
     use std::process::Stdio;
 
     let mut command = util::command::new_std_command(&program);
+    util::command::remove_application_timezone(&mut command);
     command.args(&args);
     command.envs(&env);
     if let Some(directory) = &working_directory {

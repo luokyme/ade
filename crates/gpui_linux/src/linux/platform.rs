@@ -26,7 +26,7 @@ use ashpd::{
 };
 use calloop::{LoopSignal, channel::Sender};
 use futures::channel::oneshot;
-use gpui_util::{ResultExt as _, new_std_command};
+use gpui_util::{ResultExt as _, new_std_command, remove_application_timezone};
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
@@ -535,11 +535,13 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
         let path = path.to_owned();
         self.background_executor()
             .spawn(async move {
+                let mut command = new_std_command("xdg-open");
+                remove_application_timezone(&mut command);
                 #[allow(
                     clippy::disallowed_methods,
                     reason = "running on a background thread, so blocking is fine"
                 )]
-                new_std_command("xdg-open")
+                command
                     .arg(path)
                     .status()
                     .context("invoking xdg-open")
@@ -763,6 +765,7 @@ pub(super) fn open_uri_internal(
             .spawn(async move {
                 let mut xdg_open_failed = false;
                 for mut command in open::commands(uri.to_string()) {
+                    remove_application_timezone(&mut command);
                     if let Some(token) = activation_token.as_ref() {
                         command.env("XDG_ACTIVATION_TOKEN", token);
                     }

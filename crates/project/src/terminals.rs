@@ -19,7 +19,9 @@ use terminal::{
     terminal_settings::TerminalSettings,
 };
 use util::{
-    command::new_std_command, get_default_system_shell, get_system_shell, maybe, rel_path::RelPath,
+    command::{new_std_command, remove_application_timezone},
+    get_default_system_shell, get_system_shell, maybe,
+    rel_path::RelPath,
 };
 
 use crate::{Project, ProjectPath};
@@ -560,6 +562,7 @@ impl Project {
                     }
                     None => {
                         let mut command = new_std_command(command);
+                        remove_application_timezone(&mut command);
                         command.args(args);
                         command.envs(env);
                         if let Some(path) = path {

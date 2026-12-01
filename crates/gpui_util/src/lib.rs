@@ -31,6 +31,22 @@ pub fn new_std_command(program: impl AsRef<OsStr>) -> std::process::Command {
     std::process::Command::new(program)
 }
 
+pub const ISOLATE_TIMEZONE_ENV: &str = "ADE_ISOLATE_TIMEZONE";
+pub const APPLICATION_TIMEZONE_ENV: [&str; 3] = [ISOLATE_TIMEZONE_ENV, "TZ", "TZDIR"];
+
+pub fn is_application_timezone_isolated() -> bool {
+    cfg!(target_os = "linux")
+        && env::var_os(ISOLATE_TIMEZONE_ENV).as_deref() == Some(OsStr::new("1"))
+}
+
+pub fn remove_application_timezone(command: &mut std::process::Command) {
+    if is_application_timezone_isolated() {
+        for name in APPLICATION_TIMEZONE_ENV {
+            command.env_remove(name);
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn get_powershell() -> Option<String> {
     use std::path::PathBuf;

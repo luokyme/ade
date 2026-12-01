@@ -15,7 +15,9 @@ pub(crate) fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 
 #[cfg(not(windows))]
 pub(crate) fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    Command::new(program)
+    let mut command = std::process::Command::new(program);
+    gpui_util::remove_application_timezone(&mut command);
+    Command::from(command)
 }
 
 #[cfg(unix)]

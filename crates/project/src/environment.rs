@@ -5,7 +5,13 @@ use remote::RemoteClient;
 use rpc::proto::{self, REMOTE_SERVER_PROJECT_ID};
 use std::{collections::VecDeque, path::Path, sync::Arc};
 use task::{Shell, shell_to_proto};
-use util::{ResultExt, command::new_command};
+use util::{
+    ResultExt,
+    command::{
+        APPLICATION_TIMEZONE_ENV, ISOLATE_TIMEZONE_ENV, is_application_timezone_isolated,
+        new_command,
+    },
+};
 use worktree::Worktree;
 
 use collections::HashMap;
@@ -77,6 +83,15 @@ impl ProjectEnvironment {
             return Some(HashMap::default());
         }
         if let Some(mut env) = self.cli_environment.clone() {
+            if cfg!(target_os = "linux")
+                && env
+                    .get(ISOLATE_TIMEZONE_ENV)
+                    .is_some_and(|value| value == "1")
+            {
+                for name in APPLICATION_TIMEZONE_ENV {
+                    env.remove(name);
+                }
+            }
             set_origin_marker(&mut env, EnvironmentOrigin::Cli);
             Some(env)
         } else {
@@ -412,7 +427,13 @@ async fn load_direnv_environment(
     };
 
     let args = &["export", "json"];
-    let direnv_output = new_command(&direnv_path)
+    let mut command = new_command(&direnv_path);
+    if is_application_timezone_isolated() {
+        for name in APPLICATION_TIMEZONE_ENV {
+            command.env_remove(name);
+        }
+    }
+    let direnv_output = command
         .args(args)
         .envs(env)
         .env("TERM", "dumb")
