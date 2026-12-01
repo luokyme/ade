@@ -128,7 +128,7 @@ impl ChatView {
         if !self.session.read(cx).can_edit_message(index) {
             return;
         }
-        if self.session.read(cx).kind() != crate::AgentKind::Codex {
+        if !self.session.read(cx).edits_in_fork() {
             self.edit_last_message(window, cx);
             return;
         }

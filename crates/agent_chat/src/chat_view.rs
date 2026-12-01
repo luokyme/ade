@@ -1675,7 +1675,7 @@ impl ChatView {
                         )
                     })
                     .when_some(edit_index, |this, index| {
-                        let tooltip = if self.session.read(cx).kind() == crate::AgentKind::Codex {
+                        let tooltip = if self.session.read(cx).edits_in_fork() {
                             t!("Edit message in a new chat")
                         } else {
                             t!("Edit message")

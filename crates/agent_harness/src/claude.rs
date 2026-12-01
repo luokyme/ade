@@ -489,6 +489,8 @@ fn collect_markdown_stems(dir: &std::path::Path, names: &mut HashSet<String>) {
     }
 }
 
+const SKILLS_NOTE: &str = "\n\nBefore you start, use these skills with the `Skill` tool: ";
+
 fn with_skills(prompt: &str, skills: &[SkillRef]) -> String {
     let mut names: Vec<&str> = Vec::new();
     for skill in skills {
@@ -504,7 +506,7 @@ fn with_skills(prompt: &str, skills: &[SkillRef]) -> String {
         .map(|name| format!("`{name}`"))
         .collect::<Vec<_>>()
         .join(", ");
-    format!("{prompt}\n\nBefore you start, use these skills with the `Skill` tool: {list}.")
+    format!("{prompt}{SKILLS_NOTE}{list}.")
 }
 
 fn parse_initialize_commands(response: &Value) -> Vec<SlashCommand> {
@@ -702,6 +704,26 @@ impl ClaudeHarness {
                     t!("Claude Code couldn't find your earlier message, so it may still see it.")
                         .to_string(),
                 ),
+            }
+        }
+        if request.resume.is_none()
+            && let (Some(source), Some(prompts)) =
+                (request.fork.clone(), request.fork_before.take())
+        {
+            let config_dir = self.config_dir();
+            let point = tokio::task::spawn_blocking(move || {
+                history::fork_point(&config_dir, &source, &prompts)
+            })
+            .await
+            .unwrap_or(history::ResumePoint::NotFound);
+            match point {
+                history::ResumePoint::At(id) => resume_at = Some(id),
+                history::ResumePoint::Empty => request.fork = None,
+                history::ResumePoint::NotFound => {
+                    return Err(HarnessError::Protocol(
+                        "Claude Code could not identify the message to fork before".into(),
+                    ));
+                }
             }
         }
         let discovered = self.models_cache.peek();

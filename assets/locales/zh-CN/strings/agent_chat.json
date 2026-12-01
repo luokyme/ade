@@ -30,7 +30,7 @@
   "Chat Panel": "对话面板",
   "Chats": "对话",
   "Close": "关闭",
-  "Codex could not fork at this message. The new chat uses the earlier transcript as context.": "Codex 无法从这条消息处分叉。新对话会将此前的聊天记录用作上下文。",
+  "The agent could not fork at this message. The new chat uses the earlier transcript as context.": "智能体无法从这条消息处分叉。新对话会将此前的聊天记录用作上下文。",
   "Combobulating": "整合中",
   "Command running": "命令运行中",
   "Compacting conversation…": "正在压缩对话…",

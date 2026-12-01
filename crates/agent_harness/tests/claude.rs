@@ -158,6 +158,57 @@ async fn a_dropped_prompt_resumes_the_chat_just_before_it() {
 }
 
 #[tokio::test]
+async fn a_fork_before_a_prompt_copies_the_chat_just_before_it() {
+    let config = tempfile::tempdir().expect("temporary directory");
+    let project = config.path().join("projects").join("-tmp");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let records = [
+        r#"{"type":"user","uuid":"ask","parentUuid":null,"message":{"content":"hi"}}"#,
+        r#"{"type":"assistant","uuid":"answer","parentUuid":"ask","message":{"content":[]}}"#,
+        r#"{"type":"system","uuid":"timing","parentUuid":"answer"}"#,
+        r#"{"type":"user","uuid":"typo","parentUuid":"timing","message":{"content":"fix teh bug"}}"#,
+    ];
+    std::fs::write(project.join("sess-drop.jsonl"), records.join("\n")).expect("chat file");
+    let harness = ClaudeHarness::new()
+        .with_executable(fixture_path())
+        .with_config_dir(config.path());
+    let fork = |prompts: &[&str]| {
+        let mut request = request("scenario:drop");
+        request.fork = Some("sess-drop".into());
+        request.fork_before = Some(prompts.iter().map(|prompt| prompt.to_string()).collect());
+        request
+    };
+    let reply = |events: &[AgentEvent]| -> String {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let events = run_to_end(&harness, fork(&["hi", "fix teh bug"]), controls("Allow").0).await;
+    assert_eq!(reply(&events), "at answer");
+
+    let events = run_to_end(&harness, fork(&["hi"]), controls("Allow").0).await;
+    assert_eq!(
+        reply(&events),
+        "fresh",
+        "forking before the first prompt starts over"
+    );
+
+    let error = match harness
+        .run(fork(&["hi", "something else"]), controls("Allow").0)
+        .await
+    {
+        Ok(_) => panic!("a fork at an unknown prompt must not start"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, HarnessError::Protocol(_)), "{error:?}");
+}
+
+#[tokio::test]
 async fn permission_changes_reach_a_running_turn() {
     let (mut controls, _steer, _token) = controls("Deny");
     let (permission_tx, permission_rx) = tokio::sync::watch::channel(PermissionMode::Ask);

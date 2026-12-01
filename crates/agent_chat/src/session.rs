@@ -1658,9 +1658,14 @@ impl AgentSession {
         Some(prompt)
     }
 
+    /// Whether editing a message opens a fork that leaves it out, instead of rewinding this chat.
+    pub(crate) fn edits_in_fork(&self) -> bool {
+        matches!(self.kind(), AgentKind::Codex | AgentKind::Claude)
+    }
+
     pub(crate) fn can_edit_message(&self, index: usize) -> bool {
         !self.deleted
-            && if self.kind() == AgentKind::Codex {
+            && if self.edits_in_fork() {
                 matches!(self.entries().get(index), Some(Entry::User { .. }))
             } else {
                 self.editable_message() == Some(index)
@@ -2195,7 +2200,7 @@ impl AgentSession {
             self.metadata.fork_source = None;
             if self.metadata.fork_before.take().is_some() && self.metadata.fork_context.is_some() {
                 self.push_notice(
-                    t!("Codex could not fork at this message. The new chat uses the earlier transcript as context.").to_string(),
+                    t!("The agent could not fork at this message. The new chat uses the earlier transcript as context.").to_string(),
                     false,
                     cx,
                 );
@@ -4206,7 +4211,7 @@ impl AgentStore {
         cx: &mut Context<Self>,
     ) -> Option<(Entity<AgentSession>, Prompt)> {
         let parent = parent.read(cx);
-        if parent.kind() != AgentKind::Codex || parent.is_deleted() {
+        if !parent.edits_in_fork() || parent.is_deleted() {
             return None;
         }
         let prompt = parent.message_prompt(index)?;
@@ -7369,79 +7374,81 @@ done
     }
 
     #[gpui::test]
-    async fn editing_a_codex_message_forks_only_the_earlier_transcript(cx: &mut TestAppContext) {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let store = new_store(directory.path(), cx);
-        let parent = store.update(cx, |store, cx| {
-            store.create_session(AgentKind::Codex, directory.path().to_path_buf(), cx)
-        });
-        let attachment = directory.path().join("image.png");
-        let skill = SkillRef {
-            name: "review".into(),
-            path: directory
-                .path()
-                .join("SKILL.md")
-                .to_string_lossy()
-                .into_owned(),
-        };
-        parent.update(cx, |parent, cx| {
-            parent.set_native_session_id("source-thread".into(), cx);
-            parent
-                .transcript
-                .push_user("earlier".into(), Vec::new(), Vec::new());
-            parent.append_text("earlier answer", false, cx);
-            parent.transcript.push_user(
-                "selected $review".into(),
-                vec![attachment.clone()],
-                vec![skill.clone()],
-            );
-            parent.append_text("excluded answer", false, cx);
-            parent
-                .transcript
-                .push_user("later".into(), Vec::new(), Vec::new());
-        });
+    async fn editing_a_message_forks_only_the_earlier_transcript(cx: &mut TestAppContext) {
+        for kind in [AgentKind::Codex, AgentKind::Claude] {
+            let directory = tempfile::tempdir().expect("temporary directory");
+            let store = new_store(directory.path(), cx);
+            let parent = store.update(cx, |store, cx| {
+                store.create_session(kind, directory.path().to_path_buf(), cx)
+            });
+            let attachment = directory.path().join("image.png");
+            let skill = SkillRef {
+                name: "review".into(),
+                path: directory
+                    .path()
+                    .join("SKILL.md")
+                    .to_string_lossy()
+                    .into_owned(),
+            };
+            parent.update(cx, |parent, cx| {
+                parent.set_native_session_id("source-thread".into(), cx);
+                parent
+                    .transcript
+                    .push_user("earlier".into(), Vec::new(), Vec::new());
+                parent.append_text("earlier answer", false, cx);
+                parent.transcript.push_user(
+                    "selected $review".into(),
+                    vec![attachment.clone()],
+                    vec![skill.clone()],
+                );
+                parent.append_text("excluded answer", false, cx);
+                parent
+                    .transcript
+                    .push_user("later".into(), Vec::new(), Vec::new());
+            });
 
-        let (fork, prompt) = store
-            .update(cx, |store, cx| store.fork_for_edit(&parent, 2, cx))
-            .expect("fork at the selected message");
-        assert_eq!(prompt.text, "selected $review");
-        assert_eq!(prompt.attachments, [attachment]);
-        assert_eq!(prompt.skills, [skill]);
-        parent.update(cx, |parent, cx| {
-            parent.update_metadata(|metadata| metadata.title = "Renamed".into(), cx);
-        });
-        fork.read_with(cx, |fork, cx| {
-            assert_eq!(
-                summarize(&fork.entries()[..2], cx),
-                ["user: earlier", "assistant: earlier answer"]
-            );
-            assert!(matches!(
-                &fork.entries()[2..],
-                [Entry::Notice {
-                    is_error: false,
-                    ..
-                }]
-            ));
-            let metadata = fork.metadata();
-            assert_eq!(metadata.fork_source.as_deref(), Some("source-thread"));
-            assert_eq!(
-                metadata.fork_before.as_deref().expect("fork boundary"),
-                ["earlier", "selected $review"]
-            );
-            assert!(metadata.native_session_id.is_none());
-        });
-        parent.read_with(cx, |parent, cx| {
-            assert_eq!(
-                summarize(parent.entries(), cx),
-                [
-                    "user: earlier",
-                    "assistant: earlier answer",
-                    "user: selected $review",
-                    "assistant: excluded answer",
-                    "user: later",
-                ]
-            );
-        });
+            let (fork, prompt) = store
+                .update(cx, |store, cx| store.fork_for_edit(&parent, 2, cx))
+                .expect("fork at the selected message");
+            assert_eq!(prompt.text, "selected $review");
+            assert_eq!(prompt.attachments, [attachment]);
+            assert_eq!(prompt.skills, [skill]);
+            parent.update(cx, |parent, cx| {
+                parent.update_metadata(|metadata| metadata.title = "Renamed".into(), cx);
+            });
+            fork.read_with(cx, |fork, cx| {
+                assert_eq!(
+                    summarize(&fork.entries()[..2], cx),
+                    ["user: earlier", "assistant: earlier answer"]
+                );
+                assert!(matches!(
+                    &fork.entries()[2..],
+                    [Entry::Notice {
+                        is_error: false,
+                        ..
+                    }]
+                ));
+                let metadata = fork.metadata();
+                assert_eq!(metadata.fork_source.as_deref(), Some("source-thread"));
+                assert_eq!(
+                    metadata.fork_before.as_deref().expect("fork boundary"),
+                    ["earlier", "selected $review"]
+                );
+                assert!(metadata.native_session_id.is_none());
+            });
+            parent.read_with(cx, |parent, cx| {
+                assert_eq!(
+                    summarize(parent.entries(), cx),
+                    [
+                        "user: earlier",
+                        "assistant: earlier answer",
+                        "user: selected $review",
+                        "assistant: excluded answer",
+                        "user: later",
+                    ]
+                );
+            });
+        }
     }
 
     #[gpui::test]

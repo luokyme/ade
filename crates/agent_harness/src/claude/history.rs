@@ -6,6 +6,8 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
+use super::SKILLS_NOTE;
+use super::catalog::ULTRATHINK_PREFIX;
 use super::normalize::decode_tool_use;
 use crate::{AgentEvent, ExternalSession, HarnessError};
 
@@ -395,33 +397,35 @@ pub(crate) enum ResumePoint {
     NotFound,
 }
 
-pub(crate) fn resume_point(config_dir: &Path, session_id: &str, prompt: &str) -> ResumePoint {
+fn session_records(config_dir: &Path, session_id: &str) -> Option<Vec<Value>> {
     if !valid_session_id(session_id) {
-        return ResumePoint::NotFound;
+        return None;
     }
     // Scan every project dir instead of re-deriving the CLI's cwd encoding.
-    let Some(records) = std::fs::read_dir(config_dir.join("projects"))
+    std::fs::read_dir(config_dir.join("projects"))
         .into_iter()
         .flatten()
         .flatten()
         .find_map(|project| records(&project.path().join(format!("{session_id}.jsonl"))).ok())
-    else {
-        return ResumePoint::NotFound;
-    };
-    let by_id: HashMap<&str, &Value> = records
+}
+
+fn conversation_by_id(records: &[Value]) -> HashMap<&str, &Value> {
+    records
         .iter()
         .filter(|record| is_conversation(record))
         .filter_map(|record| Some((record.get("uuid")?.as_str()?, record)))
-        .collect();
+        .collect()
+}
+
+/// The last message before `record` that the CLI can resume at.
+fn point_before(by_id: &HashMap<&str, &Value>, record: &Value) -> ResumePoint {
     let parent_of = |record: &Value| {
         record
             .get("parentUuid")
             .and_then(Value::as_str)
             .map(str::to_owned)
     };
-    let Some(mut parent) = by_id.get(prompt).map(|record| parent_of(record)) else {
-        return ResumePoint::NotFound;
-    };
+    let mut parent = parent_of(record);
     for _ in 0..by_id.len() {
         let Some(id) = parent else {
             return ResumePoint::Empty;
@@ -439,6 +443,77 @@ pub(crate) fn resume_point(config_dir: &Path, session_id: &str, prompt: &str) ->
         parent = parent_of(record);
     }
     ResumePoint::NotFound
+}
+
+pub(crate) fn resume_point(config_dir: &Path, session_id: &str, prompt: &str) -> ResumePoint {
+    let Some(records) = session_records(config_dir, session_id) else {
+        return ResumePoint::NotFound;
+    };
+    let by_id = conversation_by_id(&records);
+    match by_id.get(prompt) {
+        Some(record) => point_before(&by_id, record),
+        None => ResumePoint::NotFound,
+    }
+}
+
+fn is_prompt(record: &Value) -> bool {
+    if record.get("type").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    let blocks = record
+        .pointer("/message/content")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let has_block = |kind: &str| {
+        blocks
+            .iter()
+            .any(|block| block.get("type").and_then(Value::as_str) == Some(kind))
+    };
+    // Cutting before a tool result would orphan the tool call it answers.
+    if has_block("tool_result") {
+        return false;
+    }
+    user_text(record).is_some()
+        || (has_block("image") && record.get("isMeta").and_then(Value::as_bool) != Some(true))
+}
+
+/// Whether the CLI recorded `typed`, which Ade may have sent with a reasoning prefix or a skills note.
+fn same_prompt(recorded: &str, typed: &str) -> bool {
+    let typed = typed.trim();
+    let recorded = recorded.trim();
+    if recorded == typed {
+        return true;
+    }
+    let recorded = recorded
+        .strip_prefix(ULTRATHINK_PREFIX)
+        .unwrap_or(recorded);
+    let recorded = recorded
+        .rsplit_once(SKILLS_NOTE)
+        .map_or(recorded, |(prompt, _)| prompt);
+    recorded.trim() == typed
+}
+
+/// Where a fork of `session_id` stops so it leaves out the last of `prompts` and all that follows.
+///
+/// `prompts` are the chat's delivered prompts in order, through the one to leave out.
+pub(crate) fn fork_point(config_dir: &Path, session_id: &str, prompts: &[String]) -> ResumePoint {
+    let Some(records) = session_records(config_dir, session_id) else {
+        return ResumePoint::NotFound;
+    };
+    let recorded: Vec<&Value> = active_branch(&records)
+        .into_iter()
+        .filter(|record| is_prompt(record))
+        .take(prompts.len())
+        .collect();
+    let matches = recorded.len() == prompts.len()
+        && recorded.iter().zip(prompts).all(|(record, typed)| {
+            same_prompt(&user_text(record).unwrap_or_default(), typed)
+        });
+    match recorded.last() {
+        Some(target) if matches => point_before(&conversation_by_id(&records), target),
+        _ => ResumePoint::NotFound,
+    }
 }
 
 pub(crate) fn read_history(
@@ -678,5 +753,69 @@ mod tests {
             (sessions[0].id.as_str(), sessions[0].title.as_str()),
             ("session-0000", "Renamed")
         );
+    }
+
+    fn fork_point_in(records: &[Value], prompts: &[&str]) -> ResumePoint {
+        let config = tempfile::tempdir().expect("config folder");
+        write_session(config.path(), Path::new("/work"), "source", records);
+        let prompts: Vec<String> = prompts.iter().map(|prompt| prompt.to_string()).collect();
+        fork_point(config.path(), "source", &prompts)
+    }
+
+    fn describe(point: ResumePoint) -> String {
+        match point {
+            ResumePoint::At(id) => format!("at:{id}"),
+            ResumePoint::Empty => "empty".into(),
+            ResumePoint::NotFound => "not found".into(),
+        }
+    }
+
+    #[test]
+    fn a_fork_stops_before_the_edited_prompt() {
+        let records = vec![
+            user("u1", None, json!("Ultrathink:\nFirst")),
+            assistant(
+                "a1",
+                "u1",
+                json!([{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]),
+            ),
+            user(
+                "r1",
+                Some("a1"),
+                json!([{"type": "tool_result", "tool_use_id": "t1", "content": "src"}]),
+            ),
+            assistant("a2", "r1", json!([{"type": "text", "text": "Done"}])),
+            json!({"type": "attachment", "uuid": "x1", "parentUuid": "a2"}),
+            user(
+                "u2",
+                Some("x1"),
+                json!([{"type": "image", "source": {}}, {"type": "text", "text": "Second\n\nBefore you start, use these skills with the `Skill` tool: `review`."}]),
+            ),
+            assistant("a3", "u2", json!([{"type": "text", "text": "Ok"}])),
+            user(
+                "i1",
+                Some("a3"),
+                json!([{"type": "text", "text": "[Request interrupted by user]"}]),
+            ),
+            user("u3", Some("i1"), json!([{"type": "image", "source": {}}])),
+        ];
+        assert_eq!(describe(fork_point_in(&records, &["First"])), "empty");
+        assert_eq!(
+            describe(fork_point_in(&records, &["First", "Second"])),
+            "at:a2"
+        );
+        assert_eq!(
+            describe(fork_point_in(&records, &["First", "Second", ""])),
+            "at:i1"
+        );
+        assert_eq!(
+            describe(fork_point_in(&records, &["First", "Other"])),
+            "not found"
+        );
+        assert_eq!(
+            describe(fork_point_in(&records, &["First", "Second", "", "Fourth"])),
+            "not found"
+        );
+        assert_eq!(describe(fork_point_in(&records, &[])), "not found");
     }
 }
