@@ -4379,6 +4379,45 @@ impl AgentStore {
         self.create_session_in(kind, cwd, None, None, cx)
     }
 
+    /// Only one chat that hasn't started may exist: a matching one is reused, others are deleted.
+    pub fn start_new_chat(
+        &mut self,
+        kind: AgentKind,
+        cwd: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Entity<AgentSession> {
+        let mut unused: Vec<Entity<AgentSession>> = Vec::new();
+        for session in self
+            .live
+            .values()
+            .cloned()
+            .chain(self.released.values().filter_map(WeakEntity::upgrade))
+        {
+            if session.read(cx).is_unused() && !unused.contains(&session) {
+                unused.push(session);
+            }
+        }
+        let mut reusable = None;
+        for session in unused {
+            let (matches, id) = {
+                let session = session.read(cx);
+                (
+                    session.kind() == kind
+                        && session.metadata.cwd == cwd
+                        && session.metadata.project_root.is_none()
+                        && session.metadata.branch.is_none(),
+                    session.metadata.id.clone(),
+                )
+            };
+            if matches && reusable.is_none() {
+                reusable = Some(session);
+            } else {
+                self.delete_session(&id, cx);
+            }
+        }
+        reusable.unwrap_or_else(|| self.create_session(kind, cwd, cx))
+    }
+
     pub fn create_session_in(
         &mut self,
         kind: AgentKind,
@@ -4742,6 +4781,47 @@ pub(crate) mod tests {
         feed_events(&session, reported("default"), cx);
         feed_events(&session, reported("default"), cx);
         assert_eq!(notices(cx), 1);
+    }
+
+    #[gpui::test]
+    async fn only_one_unstarted_chat_exists_at_a_time(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        let cwd = directory.path().to_path_buf();
+        let start = |kind: AgentKind, cx: &mut TestAppContext| {
+            store.update(cx, |store, cx| store.start_new_chat(kind, cwd.clone(), cx))
+        };
+        let chat_ids = |cx: &mut TestAppContext| {
+            store.read_with(cx, |store, _| {
+                let mut ids: Vec<String> = store
+                    .sessions
+                    .iter()
+                    .map(|metadata| metadata.id.clone())
+                    .collect();
+                ids.sort();
+                ids
+            })
+        };
+        let id = |session: &Entity<AgentSession>, cx: &mut TestAppContext| {
+            session.read_with(cx, |session, _| session.metadata.id.clone())
+        };
+
+        let first = start(AgentKind::Claude, cx);
+        let again = start(AgentKind::Claude, cx);
+        assert_eq!(first, again);
+        assert_eq!(chat_ids(cx), vec![id(&first, cx)]);
+
+        let codex = start(AgentKind::Codex, cx);
+        assert!(first.read_with(cx, |session, _| session.is_deleted()));
+        assert_eq!(chat_ids(cx), vec![id(&codex, cx)]);
+
+        feed_events(&codex, Vec::new(), cx);
+        let next = start(AgentKind::Codex, cx);
+        assert_ne!(next, codex);
+        assert!(!codex.read_with(cx, |session, _| session.is_deleted()));
+        let mut expected = vec![id(&codex, cx), id(&next, cx)];
+        expected.sort();
+        assert_eq!(chat_ids(cx), expected);
     }
 
     #[gpui::test]

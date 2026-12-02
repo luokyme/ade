@@ -1,12 +1,11 @@
 use crate::{
-    EXCLUDE_PLACEHOLDER, INCLUDE_PLACEHOLDER, REPLACE_PLACEHOLDER, ReplaceAll, ReplaceNext,
-    SearchOption, SearchOptions, SearchSource, ToggleCaseSensitive, ToggleIncludeIgnored,
-    ToggleRegex, ToggleReplace, ToggleWholeWord,
+    REPLACE_PLACEHOLDER, ReplaceAll, ReplaceNext, SearchOption, SearchOptions, SearchSource,
+    ToggleCaseSensitive, ToggleIncludeIgnored, ToggleRegex, ToggleReplace, ToggleWholeWord,
     project_search::{
         ProjectSearch, ProjectSearchSettings, ProjectSearchView, QuerySeed, SearchMode,
         ToggleFilters, contains_uppercase, query_seed, split_glob_patterns,
     },
-    search_bar::render_text_input,
+    search_bar::render_text_input_with_font,
 };
 use anyhow::Result;
 use collections::{HashMap, HashSet};
@@ -29,6 +28,7 @@ use project::{Project, ProjectPath, search::SearchQuery};
 use settings::{DockSide, IntoGpui, RegisterSetting, Settings, SettingsStore};
 use std::{ops::Range, sync::Arc, time::Duration};
 use text::{Bias, ToPoint as _};
+use theme_settings::ThemeSettings;
 use ui::{Icon, IconButton, IconButtonShape, IconName, Label, ListItem, Tooltip, prelude::*};
 use util::paths::{PathMatcher, PathStyle};
 use workspace::{
@@ -172,10 +172,9 @@ impl SearchPanel {
             });
             let replacement_editor =
                 single_line_editor(&i18n::translate(REPLACE_PLACEHOLDER), window, cx);
-            let included_files_editor =
-                single_line_editor(&i18n::translate(INCLUDE_PLACEHOLDER), window, cx);
+            let included_files_editor = single_line_editor(&t!("e.g. src/**/*.rs"), window, cx);
             let excluded_files_editor =
-                single_line_editor(&i18n::translate(EXCLUDE_PLACEHOLDER), window, cx);
+                single_line_editor(&t!("e.g. vendor/*, *.lock"), window, cx);
 
             let subscriptions = vec![
                 cx.observe_in(&search, window, |this: &mut Self, _, window, cx| {
@@ -216,7 +215,7 @@ impl SearchPanel {
                     &EditorSettings::get_global(cx).search,
                 ),
                 replace_enabled: false,
-                filters_enabled: false,
+                filters_enabled: true,
                 error: None,
                 files: Vec::new(),
                 entries: Vec::new(),
@@ -981,8 +980,9 @@ impl SearchPanel {
         let border_color = if focus_handle.is_focused(window) {
             colors.border_focused
         } else {
-            colors.border_variant
+            colors.border
         };
+        let font = ThemeSettings::get_global(cx).ui_font.clone();
         h_flex()
             .id(SharedString::from(format!(
                 "search-panel-input-{}",
@@ -1004,9 +1004,94 @@ impl SearchPanel {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(render_text_input(editor, None, cx)),
+                    .child(render_text_input_with_font(editor, None, font, cx)),
             )
             .children(trailing)
+    }
+
+    fn render_header(&self, cx: &Context<Self>) -> impl IntoElement {
+        let has_query = !self.query_text(cx).is_empty();
+        let has_results = !self.files.is_empty();
+        let query_focus_handle = self.query_editor.focus_handle(cx);
+        let action_button = |id: &'static str,
+                             icon: IconName,
+                             label: &'static str,
+                             action: &'static dyn Action,
+                             enabled: bool| {
+            IconButton::new(id, icon)
+                .shape(IconButtonShape::Square)
+                .icon_size(IconSize::Small)
+                .disabled(!enabled)
+                .tooltip({
+                    let focus_handle = query_focus_handle.clone();
+                    move |_, cx| {
+                        Tooltip::for_action_in(i18n::translate(label), action, &focus_handle, cx)
+                    }
+                })
+                .on_click({
+                    let focus_handle = query_focus_handle.clone();
+                    move |_, window, cx| focus_handle.dispatch_action(action, window, cx)
+                })
+        };
+        let all_collapsed = has_results
+            && self
+                .files
+                .iter()
+                .all(|file| self.collapsed_files.contains(&file.buffer_id));
+        let (collapse_icon, collapse_label, collapse_action): (
+            IconName,
+            &'static str,
+            &'static dyn Action,
+        ) = if all_collapsed {
+            (IconName::ListTree, n!("Expand All"), &ExpandAllEntries)
+        } else {
+            (
+                IconName::ListCollapse,
+                n!("Collapse All"),
+                &CollapseAllEntries,
+            )
+        };
+        h_flex()
+            .flex_none()
+            .h_8()
+            .pl_2()
+            .pr_1()
+            .gap_2()
+            .justify_between()
+            .child(Label::new(t!("Search")).color(Color::Muted))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_0p5()
+                    .child(action_button(
+                        "search-panel-refresh",
+                        IconName::RotateCw,
+                        n!("Refresh"),
+                        &RefreshResults,
+                        has_query,
+                    ))
+                    .child(action_button(
+                        "search-panel-clear",
+                        IconName::Eraser,
+                        n!("Clear Search Results"),
+                        &ClearResults,
+                        has_query || has_results,
+                    ))
+                    .child(action_button(
+                        "search-panel-collapse-all",
+                        collapse_icon,
+                        collapse_label,
+                        collapse_action,
+                        has_results,
+                    ))
+                    .child(action_button(
+                        "search-panel-open-in-editor",
+                        IconName::FileDiff,
+                        n!("Open in Editor"),
+                        &OpenInEditor,
+                        has_results,
+                    )),
+            )
     }
 
     fn render_inputs(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
@@ -1041,9 +1126,6 @@ impl SearchPanel {
             .rounded_sm()
             .cursor_pointer()
             .hover(|style| style.bg(colors.ghost_element_hover))
-            .when(self.replace_enabled, |this| {
-                this.bg(colors.ghost_element_selected)
-            })
             .tooltip({
                 let focus_handle = query_focus_handle.clone();
                 move |_, cx| {
@@ -1073,8 +1155,26 @@ impl SearchPanel {
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.replace_all(&ReplaceAll, window, cx);
-            }))
-            .into_any_element();
+            }));
+        let toggle_filters_button =
+            IconButton::new("search-panel-toggle-filters", IconName::Ellipsis)
+                .shape(IconButtonShape::Square)
+                .icon_size(IconSize::Small)
+                .toggle_state(self.filters_enabled)
+                .tooltip({
+                    let focus_handle = query_focus_handle.clone();
+                    move |_, cx| {
+                        Tooltip::for_action_in(
+                            t!("Toggle Search Details"),
+                            &ToggleFilters,
+                            &focus_handle,
+                            cx,
+                        )
+                    }
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_filters(&ToggleFilters, window, cx);
+                }));
         let include_ignored_button = SearchOption::IncludeIgnored
             .as_button(
                 self.search_options,
@@ -1084,16 +1184,16 @@ impl SearchPanel {
             .into_any_element();
         let filter_label = |text: SharedString| {
             Label::new(text)
-                .size(LabelSize::XSmall)
+                .size(LabelSize::Small)
                 .color(Color::Muted)
-                .mt_1()
+                .single_line()
+                .truncate()
         };
 
         v_flex()
+            .flex_none()
             .px_2()
-            .pt_2()
             .pb_1()
-            .gap_1()
             .child(
                 h_flex()
                     .gap_1()
@@ -1111,48 +1211,65 @@ impl SearchPanel {
                                 cx,
                             ))
                             .when(self.replace_enabled, |this| {
-                                this.child(self.render_input(
-                                    &self.replacement_editor,
-                                    Some(replace_all_button),
-                                    window,
-                                    cx,
-                                ))
+                                this.child(
+                                    h_flex()
+                                        .gap_1()
+                                        .child(self.render_input(
+                                            &self.replacement_editor,
+                                            None,
+                                            window,
+                                            cx,
+                                        ))
+                                        .child(replace_all_button),
+                                )
                             }),
                     ),
             )
-            .when(self.filters_enabled, |this| {
-                this.child(
-                    v_flex()
-                        .pl_5()
-                        .child(filter_label(t!("files to include")))
-                        .child(self.render_input(
+            .child(
+                v_flex()
+                    .pl_5()
+                    .child(
+                        h_flex()
+                            .h_6()
+                            .gap_1()
+                            .justify_between()
+                            .child(div().min_w_0().when(self.filters_enabled, |this| {
+                                this.child(filter_label(t!("files to include")))
+                            }))
+                            .child(toggle_filters_button),
+                    )
+                    .when(self.filters_enabled, |this| {
+                        this.child(self.render_input(
                             &self.included_files_editor,
                             Some(include_ignored_button),
                             window,
                             cx,
                         ))
-                        .child(filter_label(t!("files to exclude")))
-                        .child(self.render_input(&self.excluded_files_editor, None, window, cx)),
-                )
-            })
+                        .child(h_flex().h_6().child(filter_label(t!("files to exclude"))))
+                        .child(self.render_input(
+                            &self.excluded_files_editor,
+                            None,
+                            window,
+                            cx,
+                        ))
+                    }),
+            )
             .when_some(self.error.clone(), |this, error| {
                 this.child(
                     Label::new(error)
                         .size(LabelSize::Small)
                         .color(Color::Error)
-                        .ml_5(),
+                        .ml_5()
+                        .mt_1(),
                 )
             })
     }
 
-    fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_summary(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
         let search = self.search.read(cx);
-        let state = search.search_state();
-        let has_query = !self.query_text(cx).is_empty();
         let match_count = self.match_count();
-        let summary: Option<SharedString> = if search.pending_search.is_some() && match_count == 0 {
-            Some(t!("Searching…"))
-        } else if match_count > 0 {
+        let limit_reached = match_count > 0 && search.search_state().limit_reached();
+        let summary = if match_count > 0 {
             let results = if match_count == 1 {
                 t!("1 result")
             } else {
@@ -1162,111 +1279,38 @@ impl SearchPanel {
                 1 => t!("1 file"),
                 count => t!("{count} files", count = count),
             };
-            if state.limit_reached() {
-                Some(t!(
+            if limit_reached {
+                t!(
                     "{results} in {files}, limit reached",
                     results = results,
                     files = files
-                ))
+                )
             } else {
-                Some(t!("{results} in {files}", results = results, files = files))
+                t!("{results} in {files}", results = results, files = files)
             }
-        } else if has_query && state.no_results_so_far() {
-            Some(t!("No results found"))
+        } else if search.pending_search.is_some() {
+            t!("Searching…")
+        } else if self.error.is_none()
+            && !self.query_text(cx).is_empty()
+            && search.search_state().no_results_so_far()
+        {
+            t!("No results found")
         } else {
-            None
+            return None;
         };
-        let query_focus_handle = self.query_editor.focus_handle(cx);
-        let action_button = |id: &'static str,
-                             icon: IconName,
-                             label: &'static str,
-                             action: &'static dyn Action,
-                             enabled: bool| {
-            IconButton::new(id, icon)
-                .shape(IconButtonShape::Square)
-                .icon_size(IconSize::Small)
-                .disabled(!enabled)
-                .tooltip({
-                    let focus_handle = query_focus_handle.clone();
-                    move |_, cx| {
-                        Tooltip::for_action_in(i18n::translate(label), action, &focus_handle, cx)
-                    }
-                })
-                .on_click({
-                    let focus_handle = query_focus_handle.clone();
-                    move |_, window, cx| focus_handle.dispatch_action(action, window, cx)
-                })
-        };
-        let has_results = !self.files.is_empty();
-        h_flex()
-            .h_7()
-            .pl_2()
-            .pr_1()
-            .gap_2()
-            .justify_between()
-            .border_b_1()
-            .border_color(cx.theme().colors().border_variant)
-            .child(
-                div().min_w_0().overflow_hidden().child(
-                    Label::new(summary.unwrap_or_default())
-                        .size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .single_line()
-                        .truncate(),
-                ),
-            )
-            .child(
-                h_flex()
-                    .flex_none()
-                    .child(action_button(
-                        "search-panel-refresh",
-                        IconName::ArrowCircle,
-                        n!("Refresh"),
-                        &RefreshResults,
-                        has_query,
-                    ))
-                    .child(action_button(
-                        "search-panel-clear",
-                        IconName::Eraser,
-                        n!("Clear Search Results"),
-                        &ClearResults,
-                        has_query || has_results,
-                    ))
-                    .child(action_button(
-                        "search-panel-collapse-all",
-                        IconName::ListCollapse,
-                        n!("Collapse All"),
-                        &CollapseAllEntries,
-                        has_results,
-                    ))
-                    .child(action_button(
-                        "search-panel-open-in-editor",
-                        IconName::FileDiff,
-                        n!("Open in Editor"),
-                        &OpenInEditor,
-                        has_results,
-                    ))
-                    .child(
-                        IconButton::new("search-panel-toggle-filters", IconName::Ellipsis)
-                            .shape(IconButtonShape::Square)
-                            .icon_size(IconSize::Small)
-                            .toggle_state(self.filters_enabled)
-                            .tooltip({
-                                let focus_handle = query_focus_handle.clone();
-                                move |_, cx| {
-                                    Tooltip::for_action_in(
-                                        t!("Toggle Search Details"),
-                                        &ToggleFilters,
-                                        &focus_handle,
-                                        cx,
-                                    )
-                                }
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_filters(&ToggleFilters, window, cx);
-                            })),
-                    ),
-            )
+        Some(
+            h_flex().flex_none().h_6().px_2().child(
+                Label::new(summary)
+                    .size(LabelSize::Small)
+                    .color(if limit_reached {
+                        Color::Warning
+                    } else {
+                        Color::Muted
+                    })
+                    .single_line()
+                    .truncate(),
+            ),
+        )
     }
 
     fn render_row(
@@ -1643,8 +1687,9 @@ impl Render for SearchPanel {
             .on_action(cx.listener(|this, _: &ToggleIncludeIgnored, _, cx| {
                 this.toggle_search_option(SearchOptions::INCLUDE_IGNORED, cx)
             }))
+            .child(self.render_header(cx))
             .child(self.render_inputs(window, cx))
-            .child(self.render_toolbar(cx))
+            .children(self.render_summary(cx))
             .child(self.render_results(cx))
     }
 }
@@ -2137,6 +2182,16 @@ mod tests {
 
         panel.read_with(&cx, |panel, _| {
             assert_eq!(panel.entries.len(), panel.files.len());
+        });
+
+        let expand_all = cx
+            .debug_bounds("ICON-ListTree")
+            .expect("the button should offer Expand All once every file is collapsed");
+        cx.simulate_click(expand_all.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+
+        panel.read_with(&cx, |panel, _| {
+            assert!(panel.entries.len() > panel.files.len());
         });
         editor.update_in(&mut cx, |editor, window, cx| {
             assert!(editor.focus_handle(cx).is_focused(window));

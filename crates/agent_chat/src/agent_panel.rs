@@ -150,7 +150,7 @@ pub(crate) fn create_session(
         .next()
         .unwrap_or_else(|| paths::home_dir().clone());
     let store = store_for(workspace, cx);
-    Some(store.update(cx, |store, cx| store.create_session(kind, cwd, cx)))
+    Some(store.update(cx, |store, cx| store.start_new_chat(kind, cwd, cx)))
 }
 
 pub(crate) fn chat_view_for(

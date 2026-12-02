@@ -1,5 +1,5 @@
 use editor::{Editor, EditorElement, EditorStyle, MultiBufferOffset, ToOffset};
-use gpui::{Action, App, Entity, FocusHandle, Hsla, IntoElement, TextStyle};
+use gpui::{Action, App, Entity, FocusHandle, Font, Hsla, IntoElement, TextStyle};
 use i18n::t;
 use settings::Settings;
 use theme_settings::ThemeSettings;
@@ -102,6 +102,16 @@ pub(crate) fn render_text_input(
     color_override: Option<Color>,
     app: &App,
 ) -> impl IntoElement {
+    let font = ThemeSettings::get_global(app).buffer_font.clone();
+    render_text_input_with_font(editor, color_override, font, app)
+}
+
+pub(crate) fn render_text_input_with_font(
+    editor: &Entity<Editor>,
+    color_override: Option<Color>,
+    font: Font,
+    app: &App,
+) -> impl IntoElement {
     let (color, use_syntax) = if editor.read(app).read_only(app) {
         (app.theme().colors().text_disabled, false)
     } else {
@@ -111,14 +121,13 @@ pub(crate) fn render_text_input(
         }
     };
 
-    let settings = ThemeSettings::get_global(app);
     let text_style = TextStyle {
         color,
-        font_family: settings.buffer_font.family.clone(),
-        font_features: settings.buffer_font.features.clone(),
-        font_fallbacks: settings.buffer_font.fallbacks.clone(),
+        font_family: font.family,
+        font_features: font.features,
+        font_fallbacks: font.fallbacks,
         font_size: rems(0.875).into(),
-        font_weight: settings.buffer_font.weight,
+        font_weight: font.weight,
         line_height: relative(1.3),
         ..TextStyle::default()
     };

@@ -64,6 +64,8 @@
   "Toggle Search Selection": "切换在选区中搜索",
   "Unfold": "展开",
   "Use Regular Expressions": "使用正则表达式",
+  "e.g. src/**/*.rs": "例如 src/**/*.rs",
+  "e.g. vendor/*, *.lock": "例如 vendor/*, *.lock",
   "files to exclude": "要排除的文件",
   "files to include": "要包含的文件",
   "split|Down": "向下",

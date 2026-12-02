@@ -226,10 +226,7 @@ fn new_chat_in_panel(
     };
     let store = store_for(workspace, cx);
     store.update(cx, |store, cx| store.update_agent_if_due(kind, cx));
-    let project = workspace.project().clone();
-    let weak_workspace = cx.entity().downgrade();
-    let view = cx.new(|cx| ChatView::new(session, store, project, weak_workspace, window, cx));
-    move_chat_to_panel(workspace, view, window, cx);
+    show_chat_in_panel(workspace, session, store, window, cx);
 }
 
 fn saved_chats_key(workspace_id: WorkspaceId) -> String {

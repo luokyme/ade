@@ -280,7 +280,6 @@ impl Render for BackgroundTasksCard {
                                             .p(px(3.))
                                             .rounded(px(4.))
                                             .cursor_pointer()
-                                            .text_color(muted)
                                             .hover(|style| style.bg(hover))
                                             .tooltip(Tooltip::text(t!("Stop")))
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -289,7 +288,10 @@ impl Render for BackgroundTasksCard {
                                                     session.stop_background_task(&task_id)
                                                 });
                                             }))
-                                            .child(icon(IconName::AgentClose, 12.)),
+                                            // An svg paints only its own text color, never the parent's.
+                                            .child(
+                                                icon(IconName::AgentClose, 12.).text_color(muted),
+                                            ),
                                     )
                                 }),
                         )
