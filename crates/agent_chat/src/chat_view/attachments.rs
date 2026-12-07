@@ -131,6 +131,23 @@ fn shrink(path: &Path, uploads: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Stages image bytes that arrived from the mobile client like a pasted image.
+pub(crate) fn stage_image_bytes(extension: &str, bytes: &[u8]) -> Result<PathBuf> {
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        bail!("{}", t!("the image is larger than 24 MB"));
+    }
+    let uploads = uploads_dir();
+    let path = write_upload(&uploads, extension, bytes)?;
+    if matches!(extension, "png" | "jpg" | "gif" | "webp")
+        && bytes.len() as u64 <= MAX_SENT_IMAGE_BYTES
+    {
+        return Ok(path);
+    }
+    let converted = stage_image_file(&path, &uploads);
+    std::fs::remove_file(&path).log_err();
+    converted
+}
+
 fn stage_clipboard_image(image: &Image, uploads: &Path) -> Result<PathBuf> {
     let extension = match image.format {
         ImageFormat::Png => "png",
@@ -204,7 +221,11 @@ impl ChatView {
             prompt: Some(t!("Attach")),
         });
         cx.spawn_in(window, async move |this, cx| {
-            let Some(paths) = picked.await.ok().and_then(|result| result.log_err()).flatten()
+            let Some(paths) = picked
+                .await
+                .ok()
+                .and_then(|result| result.log_err())
+                .flatten()
             else {
                 return;
             };
@@ -300,7 +321,11 @@ impl ChatView {
     }
 
     pub(super) fn render_attachment_strip(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        if self.attachments.is_empty() && self.attachment_error.is_none() && self.staging_count == 0 {
+        if self.attachments.is_empty()
+            && self.attachment_error.is_none()
+            && self.staging_count == 0
+            && !self.loading_chat_references
+        {
             return None;
         }
         let colors = cx.theme().colors();
@@ -312,73 +337,77 @@ impl ChatView {
                 .px(px(STRIP_PAD_X))
                 .pt(px(STRIP_PAD_TOP))
                 .gap(px(6.))
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap(px(STRIP_GAP))
-                        .children(self.attachments.iter().enumerate().map(|(index, path)| {
-                            let group: SharedString = format!("agent-attachment-{index}").into();
-                            div()
-                                .group(group.clone())
-                                .flex_none()
-                                .relative()
-                                .p(px(REMOVE_OVERHANG))
-                                .m(px(-REMOVE_OVERHANG))
-                                .child(
-                                    div()
-                                        .id(("agent-attachment", index))
-                                        .size(px(THUMBNAIL_SIZE))
-                                        .rounded(px(8.))
-                                        .overflow_hidden()
-                                        .border_1()
-                                        .border_color(frame)
-                                        .cursor_pointer()
-                                        .child(
-                                            img(path.clone())
-                                                .image_cache(&self.images)
-                                                .w(px(THUMBNAIL_SIZE - 2.))
-                                                .h(px(THUMBNAIL_SIZE - 2.))
-                                                .rounded(px(7.))
-                                                .object_fit(ObjectFit::Cover),
-                                        )
-                                        .on_click({
-                                            let path = path.clone();
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.open_image(path.clone(), window, cx)
-                                            })
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .id(("agent-attachment-remove", index))
-                                        .absolute()
-                                        .top_0()
-                                        .right_0()
-                                        .size(px(18.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded_full()
-                                        .bg(colors.background.alpha(1.0))
-                                        .shadow_sm()
-                                        .cursor_pointer()
-                                        .visible_on_hover(group)
-                                        .tooltip(Tooltip::text(t!("Remove")))
-                                        .child(icon(
-                                            IconName::AgentClose,
-                                            px(CLOSE_GLYPH),
-                                            colors.text_muted,
-                                        ))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            if index < this.attachments.len() {
-                                                this.attachments.remove(index);
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
-                        })),
-                )
+                .child(h_flex().flex_wrap().gap(px(STRIP_GAP)).children(
+                    self.attachments.iter().enumerate().map(|(index, path)| {
+                        let group: SharedString = format!("agent-attachment-{index}").into();
+                        div()
+                            .group(group.clone())
+                            .flex_none()
+                            .relative()
+                            .p(px(REMOVE_OVERHANG))
+                            .m(px(-REMOVE_OVERHANG))
+                            .child(
+                                div()
+                                    .id(("agent-attachment", index))
+                                    .size(px(THUMBNAIL_SIZE))
+                                    .rounded(px(8.))
+                                    .overflow_hidden()
+                                    .border_1()
+                                    .border_color(frame)
+                                    .cursor_pointer()
+                                    .child(
+                                        img(path.clone())
+                                            .image_cache(&self.images)
+                                            .w(px(THUMBNAIL_SIZE - 2.))
+                                            .h(px(THUMBNAIL_SIZE - 2.))
+                                            .rounded(px(7.))
+                                            .object_fit(ObjectFit::Cover),
+                                    )
+                                    .on_click({
+                                        let path = path.clone();
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.open_image(path.clone(), window, cx)
+                                        })
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(("agent-attachment-remove", index))
+                                    .absolute()
+                                    .top_0()
+                                    .right_0()
+                                    .size(px(18.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .bg(colors.background.alpha(1.0))
+                                    .shadow_sm()
+                                    .cursor_pointer()
+                                    .visible_on_hover(group)
+                                    .tooltip(Tooltip::text(t!("Remove")))
+                                    .child(icon(
+                                        IconName::AgentClose,
+                                        px(CLOSE_GLYPH),
+                                        colors.text_muted,
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if index < this.attachments.len() {
+                                            this.attachments.remove(index);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                    }),
+                ))
+                .when(self.loading_chat_references, |this| {
+                    this.child(
+                        Label::new(t!("Loading chats…"))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                })
                 .when(self.staging_count > 0, |this| {
                     this.child(
                         div()
@@ -433,7 +462,14 @@ mod tests {
         let chat = workspace.update_in(cx, |workspace, window, cx| {
             let weak = cx.entity().downgrade();
             let chat = cx.new(|cx| {
-                ChatView::new(session.clone(), store.clone(), project.clone(), weak, window, cx)
+                ChatView::new(
+                    session.clone(),
+                    store.clone(),
+                    project.clone(),
+                    weak,
+                    window,
+                    cx,
+                )
             });
             workspace.add_item_to_active_pane(Box::new(chat.clone()), None, true, window, cx);
             chat
@@ -497,7 +533,12 @@ mod tests {
         let bmp = directory.path().join("shot.bmp");
         image::RgbImage::new(2, 2).save(&bmp).expect("write bmp");
         let converted = stage_image_file(&bmp, &uploads).expect("bmp");
-        assert_eq!(converted.extension().and_then(|extension| extension.to_str()), Some("png"));
+        assert_eq!(
+            converted
+                .extension()
+                .and_then(|extension| extension.to_str()),
+            Some("png")
+        );
         assert!(converted.starts_with(&uploads));
 
         let big = directory.path().join("big.png");

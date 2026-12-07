@@ -15,6 +15,8 @@ doctest = false
 [dependencies]
 agent_harness.workspace = true
 anyhow.workspace = true
+async-tungstenite = { workspace = true, features = ["tokio-runtime", "tokio-rustls-manual-roots"] }
+base64.workspace = true
 chrono.workspace = true
 collections.workspace = true
 command_palette_hooks.workspace = true
@@ -29,6 +31,7 @@ fuzzy_nucleo.workspace = true
 gpui.workspace = true
 gpui_tokio.workspace = true
 http_client.workspace = true
+http_client_tls.workspace = true
 i18n.workspace = true
 image.workspace = true
 language.workspace = true
@@ -39,6 +42,7 @@ mermaid_render.workspace = true
 paths.workspace = true
 picker.workspace = true
 project.workspace = true
+qrcodegen.workspace = true
 resvg.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -47,7 +51,8 @@ theme.workspace = true
 theme_settings.workspace = true
 time.workspace = true
 time_format.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["macros", "sync", "time"] }
+tokio-rustls.workspace = true
 ui.workspace = true
 util.workspace = true
 usvg.workspace = true

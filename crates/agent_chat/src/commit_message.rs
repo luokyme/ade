@@ -36,7 +36,10 @@ pub fn generate_commit_message(
                 .discovered_models(kind)
                 .map(<[Model]>::to_vec);
             let harness = store.update(cx, |store, cx| {
-                if matches!(kind, AgentKind::Codex | AgentKind::Antigravity) {
+                if matches!(
+                    kind,
+                    AgentKind::Codex | AgentKind::Antigravity | AgentKind::MinimaxCode
+                ) {
                     store.ensure_models(kind, cx);
                 }
                 store.harness(kind)
@@ -57,7 +60,7 @@ pub fn generate_commit_message(
             .find(|candidate| !checks_install || candidate.harness.installed());
         let Some(candidate) = candidate else {
             return Err(anyhow!(t!(
-                "Install Claude Code, Codex, OpenCode or Antigravity to write commit messages."
+                "Install Claude Code, Codex or MiniMax Code to write commit messages."
             )));
         };
         let model = match chosen_model {
@@ -78,9 +81,10 @@ struct Candidate {
 async fn small_model(candidate: &Candidate) -> Option<String> {
     match candidate.kind {
         AgentKind::Claude => Some("haiku".to_owned()),
-        AgentKind::Codex | AgentKind::Antigravity => {
+        AgentKind::Codex | AgentKind::Antigravity | AgentKind::MinimaxCode => {
             let small = match candidate.kind {
                 AgentKind::Antigravity => "flash",
+                AgentKind::MinimaxCode => "Flash",
                 _ => "mini",
             };
             let models = match &candidate.discovered_models {
@@ -108,10 +112,15 @@ async fn run_once(
 ) -> Result<String> {
     let permission = match kind {
         AgentKind::Codex => PermissionMode::ReadOnly,
-        AgentKind::Claude | AgentKind::Opencode | AgentKind::Antigravity => PermissionMode::Ask,
+        AgentKind::Claude
+        | AgentKind::Opencode
+        | AgentKind::Antigravity
+        | AgentKind::MinimaxCode => PermissionMode::Ask,
     };
     let reasoning = match kind {
-        AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity => Some(ReasoningLevel::Low),
+        AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity | AgentKind::MinimaxCode => {
+            Some(ReasoningLevel::Low)
+        }
         AgentKind::Opencode => None,
     };
     let request = RunRequest {

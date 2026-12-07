@@ -4,6 +4,7 @@ mod chat_panel;
 mod chat_style;
 mod chat_view;
 mod commit_message;
+mod mobile_sync;
 mod model_picker;
 mod notifications;
 mod saved_chats;
@@ -39,11 +40,9 @@ actions!(
         NewClaudeChat,
         /// Starts a new Codex chat.
         NewCodexChat,
-        /// Starts a new OpenCode chat.
-        NewOpencodeChat,
-        /// Starts a new Antigravity chat.
-        NewAntigravityChat,
-        /// Continues a chat started in Claude Code, Codex, OpenCode or Antigravity.
+        /// Starts a new MiniMax Code chat.
+        NewMinimaxCodeChat,
+        /// Continues a chat started in Claude Code, Codex or MiniMax Code.
         ContinueSavedChat,
         /// Sends the message in the chat box.
         Send,
@@ -72,6 +71,8 @@ actions!(
         MoveChatToPanel,
         /// Moves a chat from the chat panel back into a tab.
         MoveChatToTab,
+        /// Shows the pairing link for following and controlling agent chats from a phone.
+        PairMobile,
     ]
 );
 
@@ -82,15 +83,24 @@ pub enum AgentKind {
     Codex,
     Opencode,
     Antigravity,
+    MinimaxCode,
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 4] = [
+    pub const ALL: [AgentKind; 5] = [
         AgentKind::Claude,
         AgentKind::Codex,
         AgentKind::Opencode,
         AgentKind::Antigravity,
+        AgentKind::MinimaxCode,
     ];
+
+    /// Agents that can't be started from the UI; their existing chats still open.
+    pub const HIDDEN: [AgentKind; 2] = [AgentKind::Opencode, AgentKind::Antigravity];
+
+    pub fn is_hidden(self) -> bool {
+        Self::HIDDEN.contains(&self)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -98,13 +108,14 @@ impl AgentKind {
             AgentKind::Codex => "Codex",
             AgentKind::Opencode => "OpenCode",
             AgentKind::Antigravity => "Antigravity",
+            AgentKind::MinimaxCode => "MiniMax Code",
         }
     }
 
     pub(crate) fn has_plan_usage(self) -> bool {
         match self {
             AgentKind::Claude | AgentKind::Codex => true,
-            AgentKind::Opencode | AgentKind::Antigravity => false,
+            AgentKind::Opencode | AgentKind::Antigravity | AgentKind::MinimaxCode => false,
         }
     }
 

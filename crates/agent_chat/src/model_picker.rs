@@ -10,9 +10,9 @@ use gpui::{
     AnyElement, App, Background, Bounds, BoxShadow, Context, Corners, DismissEvent, DispatchPhase,
     Div, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render,
-    SharedString, Stateful, Styled, Subscription, Svg, TextStyleRefinement,
-    Transformation, Window, canvas, div, hsla, linear_color_stop, linear_gradient, point, px,
-    radians, relative, rgb, size, svg,
+    SharedString, Stateful, Styled, Subscription, Svg, TextStyleRefinement, Transformation, Window,
+    canvas, div, hsla, linear_color_stop, linear_gradient, point, px, radians, relative, rgb, size,
+    svg,
 };
 use i18n::t;
 use settings::Settings as _;
@@ -63,6 +63,7 @@ pub(crate) fn agent_icon(kind: AgentKind) -> Icon {
         AgentKind::Codex => Icon::new(IconName::AgentCodex),
         AgentKind::Opencode => Icon::new(IconName::AgentOpencode),
         AgentKind::Antigravity => Icon::new(IconName::AgentAntigravity),
+        AgentKind::MinimaxCode => Icon::new(IconName::AgentMinimax),
     }
 }
 
@@ -72,13 +73,17 @@ fn agent_icon_name(kind: AgentKind) -> IconName {
         AgentKind::Codex => IconName::AgentCodex,
         AgentKind::Opencode => IconName::AgentOpencode,
         AgentKind::Antigravity => IconName::AgentAntigravity,
+        AgentKind::MinimaxCode => IconName::AgentMinimax,
     }
 }
 
 fn brand_tint(kind: AgentKind) -> Option<Hsla> {
     match kind {
         AgentKind::Claude => Some(rgb(CLAUDE_BRAND).into()),
-        AgentKind::Codex | AgentKind::Opencode | AgentKind::Antigravity => None,
+        AgentKind::Codex
+        | AgentKind::Opencode
+        | AgentKind::Antigravity
+        | AgentKind::MinimaxCode => None,
     }
 }
 
@@ -698,7 +703,9 @@ impl ModelPicker {
                         let selected = choice_id == current;
                         let option_id = option_id.clone();
                         div()
-                            .id(SharedString::from(format!("picker-choice-{option_id}-{choice_id}")))
+                            .id(SharedString::from(format!(
+                                "picker-choice-{option_id}-{choice_id}"
+                            )))
                             .h(px(segment_height))
                             .px(px(8.))
                             .flex()
@@ -736,7 +743,10 @@ impl ModelPicker {
         };
         let run = (f32::from(bounds.size.width) - 2. * THUMB_INSET).max(1.);
         let fraction = ((f32::from(x - bounds.origin.x) - THUMB_INSET) / run).clamp(0., 1.);
-        let Some(level) = ladder.get((fraction * last as f32).round() as usize).copied() else {
+        let Some(level) = ladder
+            .get((fraction * last as f32).round() as usize)
+            .copied()
+        else {
             return;
         };
         if self.session.read(cx).settings().reasoning != Some(level) {
@@ -928,9 +938,11 @@ impl ModelPicker {
                         .gap(px(MENU_GAP))
                         .max_h(px(compact_options_height(option_count)))
                         .overflow_y_scroll()
-                        .children(options.into_iter().map(|row| {
-                            self.render_setting_row(row, COMPACT_SETTING_HEIGHT, cx)
-                        })),
+                        .children(
+                            options.into_iter().map(|row| {
+                                self.render_setting_row(row, COMPACT_SETTING_HEIGHT, cx)
+                            }),
+                        ),
                 )
             })
             .child(
@@ -997,15 +1009,17 @@ impl ModelPicker {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| this.stop_dragging(cx)),
             )
-            .child(Plate::light(dark).apply(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(RAIL_TOP))
-                    .h(px(RAIL_HEIGHT))
-                    .rounded_full(),
-            ))
+            .child(
+                Plate::light(dark).apply(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(px(RAIL_TOP))
+                        .h(px(RAIL_HEIGHT))
+                        .rounded_full(),
+                ),
+            )
             .child(
                 canvas(
                     move |bounds, _, _| bounds_store.set(Some(bounds)),
@@ -1661,15 +1675,19 @@ mod tests {
             session.read_with(cx, |session, _| session.settings().reasoning)
         };
         assert_eq!(reasoning_at(0., cx), Some(ReasoningLevel::Low));
-        assert_eq!(reasoning_at(100. + THUMB_INSET + 95., cx), Some(ReasoningLevel::Medium));
-        assert_eq!(reasoning_at(100. + THUMB_INSET + 210., cx), Some(ReasoningLevel::High));
+        assert_eq!(
+            reasoning_at(100. + THUMB_INSET + 95., cx),
+            Some(ReasoningLevel::Medium)
+        );
+        assert_eq!(
+            reasoning_at(100. + THUMB_INSET + 210., cx),
+            Some(ReasoningLevel::High)
+        );
         assert_eq!(reasoning_at(2000., cx), Some(ReasoningLevel::Max));
     }
 
     #[gpui::test]
-    async fn a_quick_click_on_the_slider_does_not_leave_it_dragging(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    async fn a_quick_click_on_the_slider_does_not_leave_it_dragging(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             workspace::AppState::test(cx);
             editor::init(cx);

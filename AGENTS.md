@@ -17,6 +17,7 @@
 | --- | --- |
 | [memory/git-ui.md](memory/git-ui.md) | Git 面板的用户偏好与 Repositories 范围确认 |
 | [memory/local-deploy.md](memory/local-deploy.md) | 本机部署 Ade 的可行路径、资源加载限制与远端仓库现状 |
+| [memory/mobile-sync.md](memory/mobile-sync.md) | 手机端对话同步的功能范围、中继服务器环境与部署现状 |
 | [memory/upstream-sync.md](memory/upstream-sync.md) | 上游 Wu 的同步位置、功能冲突处理与增量合并 |
 
 ## 设计决策
@@ -35,6 +36,7 @@
 | [decisions/git-commit-messages.md](decisions/git-commit-messages.md) | COMMIT | Git 面板默认生成中文 Conventional Commits 提交消息 |
 | [decisions/git-panel.md](decisions/git-panel.md) | GITUI | Git 面板分区、历史记录、工作区与历史差异页 |
 | [decisions/build-features.md](decisions/build-features.md) | BUILD | 默认构建包含哪些功能：开发容器默认不编译 |
+| [decisions/mobile-sync.md](decisions/mobile-sync.md) | MOBILE | 手机端对话同步：PWA 客户端、公网中继不存储、仅 TLS 传输、按设备跨项目配对与手机打开项目 |
 | [decisions/t3-frontend.md](decisions/t3-frontend.md) | T3 | 已废止：T3 Code 前端对接（已移除，对话只保留 Ade 自己的“对话”功能） |
 
 # Rust coding guidelines

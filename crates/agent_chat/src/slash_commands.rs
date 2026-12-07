@@ -16,6 +16,7 @@ fn is_name_char(character: char) -> bool {
 pub(crate) enum TokenKind {
     Command,
     Mention,
+    Chat,
     Skill,
 }
 
@@ -25,12 +26,16 @@ impl TokenKind {
             TokenKind::Command => '/',
             TokenKind::Mention => '@',
             TokenKind::Skill => '$',
+            TokenKind::Chat => '#',
         }
     }
 
     fn accepts(self, character: char) -> bool {
         match self {
             TokenKind::Mention => !character.is_whitespace() && !matches!(character, '@' | '`'),
+            TokenKind::Chat => {
+                !character.is_whitespace() && !matches!(character, '#' | '`' | '「' | '」')
+            }
             TokenKind::Command | TokenKind::Skill => is_name_char(character),
         }
     }
@@ -42,9 +47,14 @@ pub(crate) fn command_token(text: &str, cursor: usize) -> Option<CommandToken> {
 }
 
 pub(crate) fn completion_token(text: &str, cursor: usize) -> Option<(TokenKind, CommandToken)> {
-    [TokenKind::Command, TokenKind::Mention, TokenKind::Skill]
-        .into_iter()
-        .find_map(|kind| token_of_kind(text, cursor, kind).map(|token| (kind, token)))
+    [
+        TokenKind::Command,
+        TokenKind::Mention,
+        TokenKind::Skill,
+        TokenKind::Chat,
+    ]
+    .into_iter()
+    .find_map(|kind| token_of_kind(text, cursor, kind).map(|token| (kind, token)))
 }
 
 fn token_of_kind(text: &str, cursor: usize, kind: TokenKind) -> Option<CommandToken> {
@@ -246,10 +256,18 @@ mod tests {
 
     #[test]
     fn mentions_and_skills_have_their_own_rules() {
-        let kind = |text: &str| completion_token(text, text.len()).map(|(kind, token)| (kind, token.query));
-        assert_eq!(kind("see @src/ma"), Some((TokenKind::Mention, "src/ma".into())));
+        let kind = |text: &str| {
+            completion_token(text, text.len()).map(|(kind, token)| (kind, token.query))
+        };
+        assert_eq!(
+            kind("see @src/ma"),
+            Some((TokenKind::Mention, "src/ma".into()))
+        );
         assert_eq!(kind("mail me@example.com"), None);
-        assert_eq!(kind("use $review"), Some((TokenKind::Skill, "review".into())));
+        assert_eq!(
+            kind("use $review"),
+            Some((TokenKind::Skill, "review".into()))
+        );
         assert_eq!(kind("costs $5"), None);
         assert_eq!(kind("/comp"), Some((TokenKind::Command, "comp".into())));
     }

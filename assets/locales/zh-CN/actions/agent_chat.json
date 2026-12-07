@@ -5,7 +5,7 @@
   },
   "agent_chat::ContinueSavedChat": {
     "name": "继续已保存的对话",
-    "description": "继续在 Claude Code、Codex、OpenCode 或 Antigravity 中开始的对话。"
+    "description": "继续在 Claude Code、Codex 或 MiniMax Code 中开始的对话。"
   },
   "agent_chat::DismissCommands": {
     "name": "关闭命令菜单",
@@ -19,10 +19,6 @@
     "name": "将对话移回标签页",
     "description": "把对话面板中的对话移回标签页。"
   },
-  "agent_chat::NewAntigravityChat": {
-    "name": "新建 Antigravity 对话",
-    "description": "开始新的 Antigravity 对话。"
-  },
   "agent_chat::NewClaudeChat": {
     "name": "新建 Claude 对话",
     "description": "开始新的 Claude Code 对话。"
@@ -31,9 +27,13 @@
     "name": "新建 Codex 对话",
     "description": "开始新的 Codex 对话。"
   },
-  "agent_chat::NewOpencodeChat": {
-    "name": "新建 OpenCode 对话",
-    "description": "开始新的 OpenCode 对话。"
+  "agent_chat::NewMinimaxCodeChat": {
+    "name": "新建 MiniMax Code 对话",
+    "description": "开始新的 MiniMax Code 对话。"
+  },
+  "agent_chat::PairMobile": {
+    "name": "配对手机",
+    "description": "显示配对链接，用手机查看和操作智能体对话。"
   },
   "agent_chat::RenameChat": {
     "name": "重命名对话",

@@ -39,13 +39,13 @@ use ui::{
     prelude::*,
 };
 
+use ade_actions::{
+    OpenProjectSettings, OpenSettings, OpenSettingsAt, OpenSettingsAtTarget, OpenSettingsPage,
+};
 use util::{ResultExt as _, paths::PathStyle, rel_path::RelPath};
 use workspace::{
     AppState, MultiWorkspace, OpenOptions, OpenVisible, Workspace, WorkspaceSettings,
     client_side_decorations,
-};
-use ade_actions::{
-    OpenProjectSettings, OpenSettings, OpenSettingsAt, OpenSettingsAtTarget, OpenSettingsPage,
 };
 
 use crate::components::{
@@ -595,8 +595,7 @@ fn init_renderers(cx: &mut App) {
         .add_dropdown_renderer::<settings::AgentChatDefaultEffort>()
         .add_dropdown_renderer::<settings::ClaudeCodePermissionDefault>()
         .add_dropdown_renderer::<settings::CodexPermissionDefault>()
-        .add_dropdown_renderer::<settings::OpencodePermissionDefault>()
-        .add_dropdown_renderer::<settings::AntigravityPermissionDefault>()
+        .add_dropdown_renderer::<settings::MinimaxCodePermissionDefault>()
         .add_dropdown_renderer::<settings::StatusStyle>()
         .add_dropdown_renderer::<settings::GitPanelClickBehavior>()
         .add_dropdown_renderer::<settings::GitPanelHistoryStyle>()

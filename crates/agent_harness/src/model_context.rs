@@ -31,6 +31,7 @@ pub(crate) fn context(
                 root.join("antigravity-cli").join("installation_id"),
             ]
         }
+        HarnessId::MinimaxCode => vec![home.join(".minimax").join("config.yaml")],
     };
     let binary = binary
         .canonicalize()
@@ -59,6 +60,7 @@ pub(crate) fn context(
         HarnessId::ClaudeCode => &["CLAUDE_", "ANTHROPIC_", "AWS_"],
         HarnessId::Opencode => &["OPENCODE_", "OPENAI_", "ANTHROPIC_", "GOOGLE_"],
         HarnessId::Antigravity => &["AGY_", "GEMINI_", "GOOGLE_"],
+        HarnessId::MinimaxCode => &["MCODE_", "MINIMAX_"],
     };
     let mut env: Vec<_> = std::env::vars_os()
         .filter(|(key, _)| {

@@ -38,6 +38,8 @@ pub struct AcpAgent {
     pub install_paths: fn() -> Vec<PathBuf>,
     pub searched: &'static str,
     pub update_args: &'static [&'static str],
+    /// The config option category or id that `modes` are set through; usually `mode`.
+    pub mode_option: &'static str,
     pub modes: &'static [(PermissionMode, &'static str)],
     /// When false, messages sent during a turn wait for it to end.
     pub steers_mid_turn: bool,
@@ -534,7 +536,7 @@ struct Applied {
 
 fn wanted_settings<'a>(
     model: Option<&'a str>,
-    mode: Option<&'a str>,
+    mode: Option<(&'static str, &'a str)>,
     reasoning: Option<ReasoningLevel>,
 ) -> Vec<(&'static str, &'a str)> {
     let mut wanted = Vec::new();
@@ -542,7 +544,7 @@ fn wanted_settings<'a>(
         wanted.push((MODEL, model));
     }
     if let Some(mode) = mode {
-        wanted.push((MODE, mode));
+        wanted.push(mode);
     }
     // The thinking levels on offer depend on the model, so this goes after the model switch.
     if let Some(level) = reasoning.map(thought_level) {
@@ -859,7 +861,9 @@ async fn open_session(
 
     let wanted = wanted_settings(
         request.model.as_deref(),
-        agent.mode(request.permission.for_harness(agent.id)),
+        agent
+            .mode(request.permission.for_harness(agent.id))
+            .map(|mode| (agent.mode_option, mode)),
         request.reasoning,
     );
     let applied = config
@@ -1280,12 +1284,13 @@ async fn run_session(session: Session) {
             changed = permission_changes.changed(), if permission_open => match changed {
                 Ok(()) => {
                     permission = permission_changes.borrow_and_update().for_harness(agent.id);
+                    let option = agent.mode_option;
                     if let Some(mode) = agent.mode(permission)
-                        && config.current(MODE) != Some(mode)
-                        && config.offers(MODE, mode)
-                        && let Some((method, params)) = config.set_request(&session_id, MODE, mode)
+                        && config.current(option) != Some(mode)
+                        && config.offers(option, mode)
+                        && let Some((method, params)) = config.set_request(&session_id, option, mode)
                     {
-                        config.assume(MODE, mode);
+                        config.assume(option, mode);
                         let change = client.request_now(method, params);
                         let agent = agent.name;
                         tokio::spawn(async move {
@@ -1567,6 +1572,39 @@ mod tests {
             Some((
                 "session/set_config_option",
                 json!({ "sessionId": "s", "configId": "level", "value": "low" })
+            ))
+        );
+    }
+
+    #[test]
+    fn minimax_code_permissions_go_through_their_config_option_not_the_mode() {
+        let agent = &crate::minimax::MINIMAX_CODE;
+        let config = Config::from_result(&json!({
+            "modes": {
+                "currentModeId": "default",
+                "availableModes": [{ "id": "default" }, { "id": "plan" }],
+            },
+            "configOptions": [{
+                "id": "permissionMode", "category": "_permission", "currentValue": "default",
+                "options": [
+                    { "value": "default", "name": "Ask" },
+                    { "value": "auto", "name": "Auto" },
+                    { "value": "bypassPermissions", "name": "Full access" },
+                ],
+            }],
+        }));
+        let mode = agent.mode(PermissionMode::FullAccess);
+        assert_eq!(mode, Some("bypassPermissions"));
+        let wanted = wanted_settings(None, mode.map(|mode| (agent.mode_option, mode)), None);
+        let [(option, value)] = wanted[..] else {
+            panic!("expected only the permission setting, got {wanted:?}");
+        };
+        assert!(config.offers(option, value));
+        assert_eq!(
+            config.set_request("s", option, value),
+            Some((
+                "session/set_config_option",
+                json!({ "sessionId": "s", "configId": "permissionMode", "value": "bypassPermissions" })
             ))
         );
     }

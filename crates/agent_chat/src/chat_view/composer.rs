@@ -58,9 +58,10 @@ impl ChatView {
         let fast = selection.fast_on();
         let colors = cx.theme().colors();
         let brand = match kind {
-            AgentKind::Codex | AgentKind::Opencode | AgentKind::Antigravity => {
-                agent_icon(kind).color(Color::Muted)
-            }
+            AgentKind::Codex
+            | AgentKind::Opencode
+            | AgentKind::Antigravity
+            | AgentKind::MinimaxCode => agent_icon(kind).color(Color::Muted),
             AgentKind::Claude => agent_icon(kind),
         }
         .size(icon_size_px(16., window));
@@ -120,7 +121,8 @@ impl ChatView {
         let colors = cx.theme().colors();
         let is_working = self.session.read(cx).is_working();
         let steers = AgentChatSettings::get_global(cx).steer_while_working;
-        let has_text = self.staging_count == 0
+        let has_text = !self.loading_chat_references
+            && self.staging_count == 0
             && (!self.composer.read(cx).text(cx).trim().is_empty() || !self.attachments.is_empty());
         let focus_handle = self.composer.focus_handle(cx);
         let plate = page(cx);
@@ -426,12 +428,8 @@ impl ChatView {
                                 cx.entity_id()
                             )))
                             .trigger(
-                                Chip::new(
-                                    "agent-plan-usage-chip",
-                                    6.,
-                                    usage_chip(plan_usage, cx),
-                                )
-                                .hover_background(ring_hover),
+                                Chip::new("agent-plan-usage-chip", 6., usage_chip(plan_usage, cx))
+                                    .hover_background(ring_hover),
                             )
                             .menu(move |_, cx| {
                                 let store = store.clone();

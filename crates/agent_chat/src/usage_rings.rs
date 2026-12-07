@@ -1,13 +1,16 @@
+use std::time::Duration;
+
 use crate::{
     AgentKind,
-    chat_style::{accent, hairline, popover_card, selected_row, text_faint, ui, wash},
+    chat_style::{accent, popover_card, text_faint, ui, wash},
     session::{AgentStore, ContextSnapshot},
 };
 use agent_harness::usage::{PlanUsage, UsageWindow};
+use chrono::{DateTime, Utc};
 use gpui::{
-    AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, Hsla, IntoElement, ParentElement, PathBuilder, Render, SharedString, Styled,
-    Subscription, Window, canvas, div, point, px, relative,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
+    IntoElement, ParentElement, PathBuilder, Render, SharedString, Styled, Subscription, Task,
+    Window, black, canvas, div, point, px, relative,
 };
 use i18n::t;
 use theme::ActiveTheme as _;
@@ -19,10 +22,9 @@ const USAGE_WARNING: f32 = 0.8;
 const USAGE_DANGER: f32 = 0.95;
 const USAGE_LABEL_WIDTH: f32 = 52.0;
 const USAGE_BAR_WIDTH: f32 = 88.0;
+const USAGE_MARKER_WIDTH: f32 = 2.0;
 const USAGE_PERCENT_WIDTH: f32 = 34.0;
 const USAGE_CARD_WIDTH: f32 = 350.0;
-const CARD_INSET: f32 = 4.0;
-const MENU_ITEM_RADIUS: f32 = 7.0;
 
 fn ring(fraction: f32, color: Hsla, cx: &App) -> impl IntoElement {
     let track = text_faint(cx).opacity(0.25);
@@ -122,7 +124,9 @@ fn usage_text_color(level: UsageLevel, cx: &App) -> Hsla {
 
 /// One ring per quota window, so the session limit and the weekly limit read separately.
 pub(crate) fn usage_chip(usage: Option<&PlanUsage>, cx: &App) -> gpui::Div {
-    let windows = usage.map(|usage| usage.windows.as_slice()).unwrap_or_default();
+    let windows = usage
+        .map(|usage| usage.windows.as_slice())
+        .unwrap_or_default();
     if windows.is_empty() {
         let faint = text_faint(cx);
         return ring_chip_content(None, usage_color(UsageLevel::Normal, cx), faint, cx);
@@ -222,16 +226,8 @@ pub(crate) fn menu_heading(label: &str, cx: &App) -> impl IntoElement {
         .child(tracked_upper(label))
 }
 
-fn menu_separator(cx: &App) -> impl IntoElement {
-    div()
-        .h(px(1.))
-        .mx(px(-CARD_INSET))
-        .my(px(2.))
-        .bg(hairline(0.07, cx))
-}
-
-fn usage_meter(window: &UsageWindow, cx: &App) -> gpui::Div {
-    let fraction = window.current_fraction(chrono::Utc::now());
+fn usage_meter(window: &UsageWindow, now: DateTime<Utc>, cx: &App) -> gpui::Div {
+    let fraction = window.current_fraction(now);
     let level = usage_level(fraction);
     let fill = usage_color(level, cx).opacity(match level {
         UsageLevel::Normal => 0.8,
@@ -253,17 +249,35 @@ fn usage_meter(window: &UsageWindow, cx: &App) -> gpui::Div {
             div()
                 .w(px(USAGE_BAR_WIDTH))
                 .flex_none()
-                .h(px(4.))
-                .rounded_full()
-                .overflow_hidden()
-                .bg(wash(0.08, cx))
-                .when(fraction > 0.0, |this| {
+                .relative()
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(4.))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(wash(0.08, cx))
+                        .when(fraction > 0.0, |this| {
+                            this.child(
+                                div()
+                                    .h_full()
+                                    .w(relative(fraction.max(0.015)))
+                                    .rounded_full()
+                                    .bg(fill),
+                            )
+                        }),
+                )
+                .when_some(window.elapsed_fraction(now), |this, elapsed| {
+                    let left = (USAGE_BAR_WIDTH * elapsed - USAGE_MARKER_WIDTH / 2.0)
+                        .clamp(0.0, USAGE_BAR_WIDTH - USAGE_MARKER_WIDTH);
                     this.child(
                         div()
-                            .h_full()
-                            .w(relative(fraction.max(0.015)))
-                            .rounded_full()
-                            .bg(fill),
+                            .absolute()
+                            .left(px(left))
+                            .top(px(-2.))
+                            .w(px(USAGE_MARKER_WIDTH))
+                            .h(px(8.))
+                            .bg(black()),
                     )
                 }),
         )
@@ -277,29 +291,8 @@ fn usage_meter(window: &UsageWindow, cx: &App) -> gpui::Div {
         )
 }
 
-fn meta_line(fragments: Vec<AnyElement>, cx: &App) -> gpui::Div {
-    let muted = cx.theme().colors().text_muted;
-    let mut line = h_flex()
-        .mt(px(1.))
-        .min_w_0()
-        .max_w_full()
-        .flex_wrap()
-        .gap_x(px(8.))
-        .gap_y(px(2.))
-        .text_size(ui(12.))
-        .line_height(ui(16.))
-        .text_color(muted);
-    for (index, fragment) in fragments.into_iter().enumerate() {
-        if index > 0 {
-            line = line.child(div().text_color(muted.opacity(0.3)).child("·"));
-        }
-        line = line.child(div().min_w_0().max_w_full().child(fragment));
-    }
-    line
-}
-
-fn resets_in(resets_at: chrono::DateTime<chrono::Utc>) -> Option<String> {
-    let minutes = (resets_at - chrono::Utc::now()).num_minutes();
+fn resets_in(resets_at: DateTime<Utc>, now: DateTime<Utc>) -> Option<String> {
+    let minutes = (resets_at - now).num_minutes();
     if minutes <= 0 {
         return None;
     }
@@ -371,16 +364,26 @@ pub struct UsageCard {
     kind: AgentKind,
     focus_handle: FocusHandle,
     _subscription: Subscription,
+    _clock: Task<()>,
 }
 
 impl UsageCard {
     pub fn new(store: Entity<AgentStore>, kind: AgentKind, cx: &mut Context<Self>) -> Self {
         store.update(cx, |store, cx| {
             store.refresh_plan_usage(kind, true, cx);
-            store.refresh_accounts(kind, cx);
         });
         Self {
             _subscription: cx.observe(&store, |_, _, cx| cx.notify()),
+            _clock: cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(60))
+                        .await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }),
             store,
             kind,
             focus_handle: cx.focus_handle(),
@@ -398,6 +401,7 @@ impl Focusable for UsageCard {
 
 impl Render for UsageCard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Utc::now();
         let colors = cx.theme().colors();
         let state = self.store.read(cx).plan_usage(self.kind);
         let usage = state.and_then(|state| state.usage.clone());
@@ -425,8 +429,10 @@ impl Render for UsageCard {
                             .iter()
                             .flat_map(|usage| usage.windows.iter())
                             .map(|window| {
-                                usage_meter(window, cx).when_some(
-                                    window.resets_at.and_then(resets_in),
+                                usage_meter(window, now, cx).when_some(
+                                    window
+                                        .resets_at
+                                        .and_then(|resets_at| resets_in(resets_at, now)),
                                     |this, resets| {
                                         this.child(
                                             div()
@@ -453,7 +459,9 @@ impl Render for UsageCard {
                             div()
                                 .text_size(px(12.))
                                 .text_color(colors.text_muted)
-                                .child(i18n::translate(agent_harness::usage::CLAUDE_REPORTED_USAGE)),
+                                .child(i18n::translate(
+                                    agent_harness::usage::CLAUDE_REPORTED_USAGE,
+                                )),
                         )
                     })
                     .when(loading && usage.is_none(), |this| {
@@ -465,127 +473,6 @@ impl Render for UsageCard {
                         )
                     }),
             )
-            .children(self.render_accounts(cx).unwrap_or_default())
-    }
-}
-
-impl UsageCard {
-    fn render_accounts(&self, cx: &Context<Self>) -> Option<Vec<AnyElement>> {
-        let state = self.store.read(cx).accounts(self.kind)?;
-        if state.accounts.is_empty() && state.error.is_none() {
-            return None;
-        }
-        let colors = cx.theme().colors();
-        let switching = state.switching.clone();
-        let rows = state.accounts.iter().map(|account| {
-            let account_usage = state.usage.get(&account.id);
-            let windows: Vec<UsageWindow> = if account.active {
-                Vec::new()
-            } else {
-                account_usage
-                    .and_then(|usage| usage.as_ref().ok())
-                    .map(|usage| usage.windows.iter().take(2).cloned().collect())
-                    .unwrap_or_default()
-            };
-            let usage_error = account_usage
-                .and_then(|usage| usage.as_ref().err())
-                .filter(|_| !account.active)
-                .cloned();
-            let mut meta: Vec<AnyElement> = account
-                .plan
-                .iter()
-                .map(|plan| div().child(plan.clone()).into_any_element())
-                .collect();
-            if account.active {
-                meta.push(
-                    div()
-                        .text_color(accent(cx))
-                        .child(t!("In use"))
-                        .into_any_element(),
-                );
-            } else if let Some(reason) = usage_error {
-                meta.push(div().child(reason).into_any_element());
-            }
-            if switching.as_deref() == Some(account.id.as_str()) {
-                meta.push(div().child(t!("Switching…")).into_any_element());
-            }
-            let account_id = account.id.clone();
-            let active = account.active;
-            let text = colors.text;
-            let hover = selected_row(cx);
-            h_flex()
-                .id(SharedString::from(format!("agent-account-{}", account.id)))
-                .gap(px(10.))
-                .px(px(8.))
-                .py(px(6.))
-                .rounded(px(MENU_ITEM_RADIUS))
-                .text_size(ui(13.))
-                .map(|this| {
-                    if active {
-                        this.bg(hover).text_color(text)
-                    } else {
-                        this.cursor_pointer()
-                            .text_color(text.opacity(0.9))
-                            .hover(move |style| style.bg(hover).text_color(text))
-                    }
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(account.label.clone()),
-                        )
-                        .when(!meta.is_empty(), |this| this.child(meta_line(meta, cx))),
-                )
-                .child(
-                    v_flex()
-                        .flex_none()
-                        .gap(px(2.))
-                        .children(windows.iter().map(|window| usage_meter(window, cx))),
-                )
-                .when(!active, |this| {
-                    this.on_click(cx.listener(move |this, _, _, cx| {
-                        let account_id = account_id.clone();
-                        this.store.update(cx, |store, cx| {
-                            store.activate_account(this.kind, account_id, cx)
-                        });
-                    }))
-                })
-                .into_any_element()
-        });
-        let mut elements = vec![
-            menu_separator(cx).into_any_element(),
-            menu_heading(&t!("{agent} accounts", agent = self.kind.label()), cx).into_any_element(),
-        ];
-        elements.extend(rows);
-        if let Some(error) = state.error.clone() {
-            elements.push(
-                div()
-                    .px(px(8.))
-                    .py(px(4.))
-                    .text_size(px(12.))
-                    .text_color(cx.theme().status().error)
-                    .child(error)
-                    .into_any_element(),
-            );
-        }
-        elements.push(
-            div()
-                .px(px(8.))
-                .pb(px(6.))
-                .text_size(ui(11.))
-                .text_color(text_faint(cx))
-                .child(t!(
-                    "Sign in to another account in the CLI and Ade remembers it here."
-                ))
-                .into_any_element(),
-        );
-        Some(elements)
     }
 }
 
@@ -627,17 +514,22 @@ mod tests {
         });
         let cx = &mut VisualTestContext::from_window(*window, cx);
         cx.run_until_parked();
-        let chip = cx.debug_bounds("context-chip").expect("chip is drawn").center();
+        let chip = cx
+            .debug_bounds("context-chip")
+            .expect("chip is drawn")
+            .center();
         cx.simulate_click(chip, gpui::Modifiers::none());
         cx.run_until_parked();
         assert!(card.is_deployed());
 
-        let outside = cx.debug_bounds("outside").expect("outside area is drawn").center();
+        let outside = cx
+            .debug_bounds("outside")
+            .expect("outside area is drawn")
+            .center();
         cx.simulate_click(outside, gpui::Modifiers::none());
         cx.run_until_parked();
         assert!(!card.is_deployed(), "clicking elsewhere closes the card");
     }
-
 
     #[test]
     fn token_counts_are_grouped_by_thousands() {

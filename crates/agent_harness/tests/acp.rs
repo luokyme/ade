@@ -25,6 +25,7 @@ static OLDER: AcpAgent = AcpAgent {
     install_paths: Vec::new,
     searched: "nowhere",
     update_args: &[],
+    mode_option: "mode",
     modes: &[
         (PermissionMode::Ask, "ask"),
         (PermissionMode::FullAccess, "yolo"),

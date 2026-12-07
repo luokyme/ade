@@ -1,6 +1,6 @@
 use crate::{
-    AgentChatSettings, AgentKind, ContinueSavedChat, NewAntigravityChat, NewClaudeChat,
-    NewCodexChat, NewOpencodeChat, ToggleFocus,
+    AgentChatSettings, AgentKind, ContinueSavedChat, NewClaudeChat, NewCodexChat,
+    NewMinimaxCodeChat, ToggleFocus,
     chat_style::{accent, ink, selected_row, text_faint, ui, wash, working_animation},
     chat_view::ChatView,
     session::{AgentSession, AgentStore, ChatListPrefs, ChatOutcome, ChatSort, SessionSummary},
@@ -60,7 +60,12 @@ const SPINNER_RING: [[f32; 2]; 3] = [[0.0, 1.0], [5.0, 2.0], [4.0, 3.0]];
 
 pub fn init(cx: &mut App) {
     workspace::register_serializable_item::<ChatView>(cx);
-    cx.observe_new(|workspace: &mut Workspace, _, _| {
+    cx.observe_new(|workspace: &mut Workspace, _, cx| {
+        // The store attaches mobile sync, which serves every project, so it starts with Ade
+        // instead of waiting for a chat to open.
+        if agent_chat_enabled(cx) {
+            store_for(workspace, cx);
+        }
         workspace
             .register_action(|workspace, _: &ToggleFocus, window, cx| {
                 if agent_chat_enabled(cx) {
@@ -77,19 +82,19 @@ pub fn init(cx: &mut App) {
                     new_chat(workspace, AgentKind::Codex, window, cx);
                 }
             })
-            .register_action(|workspace, _: &NewOpencodeChat, window, cx| {
+            .register_action(|workspace, _: &NewMinimaxCodeChat, window, cx| {
                 if agent_chat_enabled(cx) {
-                    new_chat(workspace, AgentKind::Opencode, window, cx);
-                }
-            })
-            .register_action(|workspace, _: &NewAntigravityChat, window, cx| {
-                if agent_chat_enabled(cx) {
-                    new_chat(workspace, AgentKind::Antigravity, window, cx);
+                    new_chat(workspace, AgentKind::MinimaxCode, window, cx);
                 }
             })
             .register_action(|workspace, _: &ContinueSavedChat, window, cx| {
                 if agent_chat_enabled(cx) {
                     crate::saved_chats::toggle(workspace, window, cx);
+                }
+            })
+            .register_action(|workspace, _: &crate::PairMobile, window, cx| {
+                if agent_chat_enabled(cx) {
+                    crate::mobile_sync::toggle_modal(workspace, window, cx);
                 }
             });
     })
@@ -659,6 +664,23 @@ impl AgentPanel {
                                 this.toggle_saved_messages(window, cx)
                             }),
                         ),
+                    )
+                    .child(
+                        HeaderButton::new(
+                            "agent-panel-mobile-sync",
+                            IconName::Smartphone,
+                            t!("Mobile Sync"),
+                        )
+                        .on_click({
+                            let workspace = self.workspace.clone();
+                            move |_, window, cx| {
+                                workspace
+                                    .update(cx, |workspace, cx| {
+                                        crate::mobile_sync::toggle_modal(workspace, window, cx)
+                                    })
+                                    .log_err();
+                            }
+                        }),
                     )
                     .child(
                         HeaderButton::new(
@@ -1624,13 +1646,17 @@ pub(crate) fn agent_logo(kind: AgentKind) -> IconName {
         AgentKind::Codex => IconName::AgentCodex,
         AgentKind::Opencode => IconName::AgentOpencode,
         AgentKind::Antigravity => IconName::AgentAntigravity,
+        AgentKind::MinimaxCode => IconName::AgentMinimax,
     }
 }
 
 pub(crate) fn agent_tint(kind: AgentKind) -> Option<Hsla> {
     match kind {
         AgentKind::Claude => Some(rgb(CLAUDE_BRAND).into()),
-        AgentKind::Codex | AgentKind::Opencode | AgentKind::Antigravity => None,
+        AgentKind::Codex
+        | AgentKind::Opencode
+        | AgentKind::Antigravity
+        | AgentKind::MinimaxCode => None,
     }
 }
 

@@ -6,12 +6,12 @@ use chrono::{DateTime, Utc};
 use i18n::t;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::HarnessId;
 
-pub const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 pub const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const FIVE_HOUR_WINDOW_SECONDS: i64 = 5 * 60 * 60;
+const WEEKLY_WINDOW_SECONDS: i64 = 7 * 24 * 60 * 60;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +19,8 @@ pub struct UsageWindow {
     pub label: String,
     pub used_fraction: f32,
     pub resets_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_seconds: Option<i64>,
 }
 
 impl UsageWindow {
@@ -29,6 +31,21 @@ impl UsageWindow {
         } else {
             self.used_fraction.clamp(0.0, 1.0)
         }
+    }
+
+    pub fn elapsed_fraction(&self, now: DateTime<Utc>) -> Option<f32> {
+        let window_seconds = self.window_seconds?;
+        if !matches!(
+            window_seconds,
+            FIVE_HOUR_WINDOW_SECONDS | WEEKLY_WINDOW_SECONDS
+        ) {
+            return None;
+        }
+        let remaining = self.resets_at? - now;
+        if remaining <= chrono::Duration::zero() {
+            return None;
+        }
+        Some((1.0 - remaining.as_seconds_f64() / window_seconds as f64).max(0.0) as f32)
     }
 }
 
@@ -48,9 +65,11 @@ pub struct UsageRequest {
 impl UsageRequest {
     pub fn parse(&self, harness: HarnessId, body: &Value) -> Option<PlanUsage> {
         let mut usage = match harness {
-            HarnessId::ClaudeCode => claude_usage_windows(body),
             HarnessId::Codex => codex_usage_snapshot(body),
-            HarnessId::Opencode | HarnessId::Antigravity => None,
+            HarnessId::ClaudeCode
+            | HarnessId::Opencode
+            | HarnessId::Antigravity
+            | HarnessId::MinimaxCode => None,
         }?;
         if usage.plan_label.is_none() {
             usage.plan_label = self.plan_label.clone();
@@ -69,38 +88,16 @@ pub async fn usage_request(harness: HarnessId) -> Result<UsageRequest, String> {
         }
         HarnessId::Opencode => Err(i18n::translate(OPENCODE_NO_USAGE).to_string()),
         HarnessId::Antigravity => Err(i18n::translate(ANTIGRAVITY_NO_USAGE).to_string()),
+        HarnessId::MinimaxCode => Err(i18n::translate(MINIMAX_CODE_NO_USAGE).to_string()),
     }
 }
 
-pub const CLAUDE_REPORTED_USAGE: &str =
-    i18n::n!("Usage shows up after Claude's next reply.");
+pub const CLAUDE_REPORTED_USAGE: &str = i18n::n!("Usage shows up after Claude's next reply.");
 pub const OPENCODE_NO_USAGE: &str = i18n::n!("OpenCode doesn't report plan usage");
 pub const ANTIGRAVITY_NO_USAGE: &str = i18n::n!("Antigravity doesn't report plan usage");
+pub const MINIMAX_CODE_NO_USAGE: &str = i18n::n!("MiniMax Code doesn't report plan usage");
 
-pub(crate) fn claude_usage_request(credentials: &Value) -> Result<UsageRequest, String> {
-    let oauth = credentials
-        .get("claudeAiOauth")
-        .ok_or_else(|| t!("Usage is only reported for Claude subscriptions").to_string())?;
-    let access_token = str_field(oauth, "accessToken")
-        .ok_or_else(|| t!("Sign in to Claude Code to see usage").to_string())?;
-    let plan_label = claude_plan(
-        str_field(oauth, "subscriptionType")
-            .map(|kind| format!("claude_{kind}"))
-            .as_deref(),
-        str_field(oauth, "rateLimitTier").as_deref(),
-    );
-    Ok(UsageRequest {
-        url: CLAUDE_USAGE_URL,
-        headers: vec![
-            ("Authorization", format!("Bearer {access_token}")),
-            ("anthropic-beta", "oauth-2025-04-20".into()),
-            ("Content-Type", "application/json".into()),
-        ],
-        plan_label,
-    })
-}
-
-pub(crate) fn codex_usage_request(auth: &Value) -> Result<UsageRequest, String> {
+fn codex_usage_request(auth: &Value) -> Result<UsageRequest, String> {
     let Some(tokens) = auth.get("tokens") else {
         return Err(if str_field(auth, "OPENAI_API_KEY").is_some() {
             t!("Usage isn't reported for API keys").to_string()
@@ -153,65 +150,6 @@ fn str_field(value: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Must match the service name Claude Code itself writes.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn claude_keychain_service(config_dir: Option<&Path>) -> String {
-    match config_dir {
-        None => "Claude Code-credentials".to_string(),
-        Some(dir) => {
-            let digest = Sha256::digest(dir.to_string_lossy().as_bytes());
-            let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-            format!("Claude Code-credentials-{}", &hex[..8])
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) mod keychain {
-    use super::*;
-    use std::time::Duration;
-
-    // An unanswered Keychain consent dialog blocks `security` indefinitely.
-    const EXEC_TIMEOUT: Duration = Duration::from_secs(15);
-
-    async fn exec(args: &[&str]) -> (bool, String) {
-        // Absolute path: a PATH-planted `security` must never see secrets.
-        let run = tokio::process::Command::new("/usr/bin/security")
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .output();
-        match tokio::time::timeout(EXEC_TIMEOUT, run).await {
-            Ok(Ok(out)) => (
-                out.status.success(),
-                String::from_utf8_lossy(&out.stdout).to_string(),
-            ),
-            _ => (false, String::new()),
-        }
-    }
-
-    pub(crate) fn account() -> String {
-        std::env::var("USER").unwrap_or_else(|_| "unknown".into())
-    }
-
-    pub(crate) async fn item_exists(service: &str) -> bool {
-        exec(&["find-generic-password", "-s", service]).await.0
-    }
-
-    pub(crate) async fn read_credentials(service: &str) -> Result<Option<Value>, String> {
-        // This probe needs no authorization, so a later failure means access was denied.
-        if !item_exists(service).await {
-            return Ok(None);
-        }
-        let (ok, stdout) = exec(&["find-generic-password", "-s", service, "-w"]).await;
-        if !ok {
-            return Err(t!("macOS Keychain denied access to the Claude Code login").to_string());
-        }
-        serde_json::from_str(stdout.trim())
-            .map(Some)
-            .map_err(|_| t!("The Claude Code Keychain entry could not be read").to_string())
-    }
-}
-
 fn parse_when(value: Option<&Value>) -> Option<DateTime<Utc>> {
     match value? {
         Value::Number(n) => DateTime::<Utc>::from_timestamp(n.as_i64()?, 0),
@@ -222,35 +160,7 @@ fn parse_when(value: Option<&Value>) -> Option<DateTime<Utc>> {
     }
 }
 
-pub(crate) fn claude_plan(org_type: Option<&str>, tier: Option<&str>) -> Option<String> {
-    let base = match org_type {
-        Some("claude_max") => "Max",
-        Some("claude_pro") => "Pro",
-        Some("claude_team") => "Team",
-        Some("claude_enterprise") => "Enterprise",
-        _ => return None,
-    };
-    let mult = tier.and_then(|t| {
-        let stem = t.strip_suffix('x')?;
-        let digits: String = stem
-            .chars()
-            .rev()
-            .take_while(char::is_ascii_digit)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        let preceded = stem.len() > digits.len()
-            && stem.as_bytes().get(stem.len() - digits.len() - 1) == Some(&b'_');
-        (!digits.is_empty() && preceded).then_some(digits)
-    });
-    Some(match mult {
-        Some(mult) => format!("{base} {mult}×"),
-        None => base.to_string(),
-    })
-}
-
-pub(crate) fn codex_plan(plan: Option<&str>) -> Option<String> {
+fn codex_plan(plan: Option<&str>) -> Option<String> {
     let plan = plan?;
     let mut chars = plan.chars();
     let first = chars.next()?;
@@ -287,6 +197,7 @@ fn codex_usage_snapshot(body: &Value) -> Option<PlanUsage> {
                 label: codex_window_label(span).to_string(),
                 used_fraction: (used / 100.0) as f32,
                 resets_at: parse_when(w.get("reset_at")),
+                window_seconds: (span > 0).then_some(span),
             });
         }
     }
@@ -301,37 +212,22 @@ fn codex_usage_snapshot(body: &Value) -> Option<PlanUsage> {
 
 /// Reads the `unifiedWindows` of Claude Code's `rate_limit_event`, whose utilization is a fraction.
 pub(crate) fn claude_reported_usage(windows: &Value) -> Option<PlanUsage> {
-    let windows: Vec<UsageWindow> = [("five_hour", t!("Session")), ("seven_day", t!("Week"))]
-        .into_iter()
-        .filter_map(|(key, label)| {
-            let window = windows.get(key)?;
-            let utilization = window.get("utilization")?.as_f64()?;
-            Some(UsageWindow {
-                label: label.to_string(),
-                used_fraction: utilization as f32,
-                resets_at: parse_when(window.get("resetsAt")),
-            })
+    let windows: Vec<UsageWindow> = [
+        ("five_hour", t!("Session"), FIVE_HOUR_WINDOW_SECONDS),
+        ("seven_day", t!("Week"), WEEKLY_WINDOW_SECONDS),
+    ]
+    .into_iter()
+    .filter_map(|(key, label, window_seconds)| {
+        let window = windows.get(key)?;
+        let utilization = window.get("utilization")?.as_f64()?;
+        Some(UsageWindow {
+            label: label.to_string(),
+            used_fraction: utilization as f32,
+            resets_at: parse_when(window.get("resetsAt")),
+            window_seconds: Some(window_seconds),
         })
-        .collect();
-    (!windows.is_empty()).then_some(PlanUsage {
-        windows,
-        plan_label: None,
     })
-}
-
-fn claude_usage_windows(body: &Value) -> Option<PlanUsage> {
-    let mut windows = Vec::new();
-    for (key, label) in [("five_hour", t!("Session")), ("seven_day", t!("Week"))] {
-        if let Some(w) = body.get(key)
-            && let Some(utilization) = w.get("utilization").and_then(|v| v.as_f64())
-        {
-            windows.push(UsageWindow {
-                label: label.to_string(),
-                used_fraction: (utilization / 100.0) as f32,
-                resets_at: parse_when(w.get("resets_at")),
-            });
-        }
-    }
+    .collect();
     (!windows.is_empty()).then_some(PlanUsage {
         windows,
         plan_label: None,
@@ -344,26 +240,13 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn claude_windows_parse_session_and_week() {
-        let usage = claude_usage_windows(&json!({
-            "five_hour": {"utilization": 42.0, "resets_at": "2099-10-04T18:00:00Z"},
-            "seven_day": {"utilization": 7.5, "resets_at": null}
-        }))
-        .unwrap();
-        assert_eq!(usage.windows.len(), 2);
-        assert_eq!(usage.windows[0].label, "Session");
-        assert!((usage.windows[0].used_fraction - 0.42).abs() < 1e-6);
-        assert!(usage.windows[0].resets_at.is_some());
-        assert_eq!(usage.windows[1].label, "Week");
-    }
-
-    #[test]
     fn reported_windows_that_have_reset_count_as_empty() {
         let now = Utc::now();
         let window = |resets_at| UsageWindow {
             label: "Session".into(),
             used_fraction: 0.6,
             resets_at,
+            window_seconds: Some(FIVE_HOUR_WINDOW_SECONDS),
         };
         let reset = window(Some(now - chrono::Duration::minutes(1)));
         let pending = window(Some(now + chrono::Duration::hours(1)));
@@ -384,28 +267,34 @@ mod tests {
         assert_eq!(usage.plan_label.as_deref(), Some("ChatGPT Plus"));
         assert_eq!(usage.windows[0].label, "Session");
         assert_eq!(usage.windows[1].label, "Week");
+        assert_eq!(
+            usage.windows[0].window_seconds,
+            Some(FIVE_HOUR_WINDOW_SECONDS)
+        );
+        assert_eq!(usage.windows[1].window_seconds, Some(WEEKLY_WINDOW_SECONDS));
         assert!((usage.windows[1].used_fraction - 0.8).abs() < 1e-6);
         assert_eq!(codex_window_label(2_592_000), "Month");
     }
 
     #[test]
-    fn claude_plans_include_tier_multipliers() {
-        assert_eq!(
-            claude_plan(Some("claude_max"), Some("default_claude_max_20x")).as_deref(),
-            Some("Max 20×")
-        );
-        assert_eq!(
-            claude_plan(Some("claude_pro"), None).as_deref(),
-            Some("Pro")
-        );
-        assert_eq!(claude_plan(Some("other"), None), None);
-    }
-
-    #[test]
-    fn relocated_config_dirs_get_their_own_keychain_service() {
-        assert_eq!(claude_keychain_service(None), "Claude Code-credentials");
-        let relocated = claude_keychain_service(Some(Path::new("/tmp/claude")));
-        assert!(relocated.starts_with("Claude Code-credentials-"));
-        assert_eq!(relocated.len(), "Claude Code-credentials-".len() + 8);
+    fn elapsed_fraction_tracks_only_active_session_and_weekly_windows() {
+        let now = DateTime::UNIX_EPOCH;
+        for window_seconds in [FIVE_HOUR_WINDOW_SECONDS, WEEKLY_WINDOW_SECONDS] {
+            let mut window = UsageWindow {
+                label: String::new(),
+                used_fraction: 0.0,
+                resets_at: Some(now),
+                window_seconds: Some(window_seconds),
+            };
+            let duration = chrono::Duration::seconds(window_seconds);
+            assert_eq!(window.elapsed_fraction(now - duration), Some(0.0));
+            assert_eq!(window.elapsed_fraction(now - duration / 2), Some(0.5));
+            assert_eq!(window.elapsed_fraction(now), None);
+            window.window_seconds = Some(30 * 24 * 60 * 60);
+            assert_eq!(window.elapsed_fraction(now - duration), None);
+            window.window_seconds = Some(window_seconds);
+            window.resets_at = None;
+            assert_eq!(window.elapsed_fraction(now - duration), None);
+        }
     }
 }

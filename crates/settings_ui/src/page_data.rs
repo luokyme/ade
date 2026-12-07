@@ -7933,7 +7933,7 @@ fn agent_chat_page() -> SettingsPage {
         ]
     }
 
-    fn new_chats_section() -> [SettingsPageItem; 6] {
+    fn new_chats_section() -> [SettingsPageItem; 5] {
         [
             SettingsPageItem::SectionHeader(n!("New Chats")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -8026,19 +8026,19 @@ fn agent_chat_page() -> SettingsPage {
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
-                title: n!("OpenCode Permission"),
+                title: n!("MiniMax Code Permission"),
                 description: n!(
-                    "The permission mode new OpenCode chats start with. You can still change it in each chat."
+                    "The permission mode new MiniMax Code chats start with. You can still change it in each chat."
                 ),
                 field: Box::new(SettingField {
-                    json_path: Some("agent_chat.default_permission.opencode"),
+                    json_path: Some("agent_chat.default_permission.minimax_code"),
                     pick: |settings_content| {
                         settings_content
                             .agent_chat
                             .as_ref()?
                             .default_permission
                             .as_ref()?
-                            .opencode
+                            .minimax_code
                             .as_ref()
                     },
                     write: |settings_content, value, _| {
@@ -8047,38 +8047,7 @@ fn agent_chat_page() -> SettingsPage {
                             .get_or_insert_default()
                             .default_permission
                             .get_or_insert_default()
-                            .opencode = value;
-                    },
-                }),
-                metadata: Some(Box::new(SettingsFieldMetadata {
-                    should_do_titlecase: Some(false),
-                    ..Default::default()
-                })),
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: n!("Antigravity Permission"),
-                description: n!(
-                    "The permission mode new Antigravity chats start with. You can still change it in each chat."
-                ),
-                field: Box::new(SettingField {
-                    json_path: Some("agent_chat.default_permission.antigravity"),
-                    pick: |settings_content| {
-                        settings_content
-                            .agent_chat
-                            .as_ref()?
-                            .default_permission
-                            .as_ref()?
-                            .antigravity
-                            .as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .agent_chat
-                            .get_or_insert_default()
-                            .default_permission
-                            .get_or_insert_default()
-                            .antigravity = value;
+                            .minimax_code = value;
                     },
                 }),
                 metadata: Some(Box::new(SettingsFieldMetadata {
@@ -8090,7 +8059,7 @@ fn agent_chat_page() -> SettingsPage {
         ]
     }
 
-    fn agents_section() -> [SettingsPageItem; 6] {
+    fn agents_section() -> [SettingsPageItem; 5] {
         [
             SettingsPageItem::SectionHeader(n!("Agents")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -8176,19 +8145,19 @@ fn agent_chat_page() -> SettingsPage {
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
-                title: n!("OpenCode"),
+                title: n!("MiniMax Code"),
                 description: n!(
-                    "Show OpenCode in the new chat menu and in Continue Saved Chat. At least one agent stays shown."
+                    "Show MiniMax Code in the new chat menu and in Continue Saved Chat. At least one agent stays shown."
                 ),
                 field: Box::new(SettingField {
-                    json_path: Some("agent_chat.agents.opencode"),
+                    json_path: Some("agent_chat.agents.minimax_code"),
                     pick: |settings_content| {
                         settings_content
                             .agent_chat
                             .as_ref()?
                             .agents
                             .as_ref()?
-                            .opencode
+                            .minimax_code
                             .as_ref()
                     },
                     write: |settings_content, value, _| {
@@ -8197,37 +8166,8 @@ fn agent_chat_page() -> SettingsPage {
                             .get_or_insert_default()
                             .agents
                             .get_or_insert_default();
-                        agents.opencode = value;
-                        keep_one_agent_shown(agents, |agents| &mut agents.opencode);
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: n!("Antigravity"),
-                description: n!(
-                    "Show Antigravity in the new chat menu and in Continue Saved Chat. At least one agent stays shown."
-                ),
-                field: Box::new(SettingField {
-                    json_path: Some("agent_chat.agents.antigravity"),
-                    pick: |settings_content| {
-                        settings_content
-                            .agent_chat
-                            .as_ref()?
-                            .agents
-                            .as_ref()?
-                            .antigravity
-                            .as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        let agents = settings_content
-                            .agent_chat
-                            .get_or_insert_default()
-                            .agents
-                            .get_or_insert_default();
-                        agents.antigravity = value;
-                        keep_one_agent_shown(agents, |agents| &mut agents.antigravity);
+                        agents.minimax_code = value;
+                        keep_one_agent_shown(agents, |agents| &mut agents.minimax_code);
                     },
                 }),
                 metadata: None,
@@ -8431,14 +8371,9 @@ fn keep_one_agent_shown(
     agents: &mut settings::AgentChatAgentsContent,
     changed: fn(&mut settings::AgentChatAgentsContent) -> &mut Option<bool>,
 ) {
-    let all_hidden = [
-        agents.claude_code,
-        agents.codex,
-        agents.opencode,
-        agents.antigravity,
-    ]
-    .iter()
-    .all(|shown| *shown == Some(false));
+    let all_hidden = [agents.claude_code, agents.codex, agents.minimax_code]
+        .iter()
+        .all(|shown| *shown == Some(false));
     if all_hidden {
         *changed(agents) = None;
     }
@@ -10353,17 +10288,18 @@ mod tests {
         let mut agents = AgentChatAgentsContent {
             claude_code: Some(false),
             codex: Some(false),
-            opencode: None,
+            opencode: Some(false),
             antigravity: Some(false),
+            minimax_code: None,
         };
-        keep_one_agent_shown(&mut agents, |agents| &mut agents.opencode);
-        assert_eq!(agents.opencode, None);
-        agents.opencode = Some(false);
-        keep_one_agent_shown(&mut agents, |agents| &mut agents.opencode);
-        assert_eq!(agents.opencode, None);
+        keep_one_agent_shown(&mut agents, |agents| &mut agents.minimax_code);
+        assert_eq!(agents.minimax_code, None);
+        agents.minimax_code = Some(false);
+        keep_one_agent_shown(&mut agents, |agents| &mut agents.minimax_code);
+        assert_eq!(agents.minimax_code, None);
         agents.codex = Some(true);
-        agents.opencode = Some(false);
-        keep_one_agent_shown(&mut agents, |agents| &mut agents.opencode);
-        assert_eq!(agents.opencode, Some(false));
+        agents.minimax_code = Some(false);
+        keep_one_agent_shown(&mut agents, |agents| &mut agents.minimax_code);
+        assert_eq!(agents.minimax_code, Some(false));
     }
 }

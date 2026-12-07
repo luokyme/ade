@@ -8,9 +8,9 @@ use anyhow::Result;
 use db::kvp::KeyValueStore;
 use futures::{StreamExt as _, stream::FuturesUnordered};
 use gpui::{
-    Action, App, AsyncWindowContext, ClickEvent, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, Global, IntoElement, ParentElement, Pixels, Render, Styled, WeakEntity, Window, div,
-    px,
+    Action, App, AsyncWindowContext, ClickEvent, Context, Entity, EventEmitter, ExternalPaths,
+    FocusHandle, Focusable, Global, IntoElement, ParentElement, Pixels, Render, Styled, WeakEntity,
+    Window, div, px,
 };
 use i18n::{n, t};
 use project::Project;

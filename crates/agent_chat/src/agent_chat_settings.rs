@@ -2,7 +2,7 @@ use agent_harness::{PermissionMode, ReasoningLevel};
 use settings::{
     AgentChatAgent, AgentChatDefaultEffort, AgentChatWhileWorking, AntigravityPermissionDefault,
     ClaudeCodePermissionDefault, CodexPermissionDefault, ContextTokens, DockSide,
-    OpencodePermissionDefault, RegisterSetting, Settings,
+    MinimaxCodePermissionDefault, OpencodePermissionDefault, RegisterSetting, Settings,
 };
 pub use settings::{AgentChatModelPickerLayout, AgentChatSendKey};
 
@@ -24,7 +24,7 @@ pub struct AgentChatSettings {
     pub notify_only_in_background: bool,
     pub auto_compact_tokens: Option<u64>,
     pub default_effort: Option<ReasoningLevel>,
-    default_permissions: [(AgentKind, PermissionMode); 4],
+    default_permissions: [(AgentKind, PermissionMode); 5],
     agents: Vec<AgentKind>,
     pub steer_while_working: bool,
     pub confirm_quit_while_working: bool,
@@ -63,13 +63,17 @@ impl Settings for AgentChatSettings {
             (AgentKind::Codex, shown.codex),
             (AgentKind::Opencode, shown.opencode),
             (AgentKind::Antigravity, shown.antigravity),
+            (AgentKind::MinimaxCode, shown.minimax_code),
         ]
         .into_iter()
-        .filter(|(_, shown)| shown.unwrap_or(true))
+        .filter(|(kind, shown)| !kind.is_hidden() && shown.unwrap_or(true))
         .map(|(kind, _)| kind)
         .collect();
         if agents.is_empty() {
-            agents = AgentKind::ALL.to_vec();
+            agents = AgentKind::ALL
+                .into_iter()
+                .filter(|kind| !kind.is_hidden())
+                .collect();
         }
         Self {
             enabled: content.enabled.unwrap_or(true),
@@ -107,6 +111,10 @@ impl Settings for AgentChatSettings {
                 (
                     AgentKind::Antigravity,
                     antigravity_permission(permission.antigravity.unwrap_or_default()),
+                ),
+                (
+                    AgentKind::MinimaxCode,
+                    minimax_code_permission(permission.minimax_code.unwrap_or_default()),
                 ),
             ],
             agents,
@@ -180,14 +188,23 @@ fn antigravity_permission(mode: AntigravityPermissionDefault) -> PermissionMode 
     }
 }
 
+fn minimax_code_permission(mode: MinimaxCodePermissionDefault) -> PermissionMode {
+    match mode {
+        MinimaxCodePermissionDefault::Ask => PermissionMode::Ask,
+        MinimaxCodePermissionDefault::Auto => PermissionMode::Auto,
+        MinimaxCodePermissionDefault::FullAccess => PermissionMode::FullAccess,
+    }
+}
+
 impl AgentKind {
     pub(crate) fn from_setting(agent: AgentChatAgent) -> Option<Self> {
         match agent {
-            AgentChatAgent::Automatic => None,
+            AgentChatAgent::Automatic | AgentChatAgent::Opencode | AgentChatAgent::Antigravity => {
+                None
+            }
             AgentChatAgent::ClaudeCode => Some(AgentKind::Claude),
             AgentChatAgent::Codex => Some(AgentKind::Codex),
-            AgentChatAgent::Opencode => Some(AgentKind::Opencode),
-            AgentChatAgent::Antigravity => Some(AgentKind::Antigravity),
+            AgentChatAgent::MinimaxCode => Some(AgentKind::MinimaxCode),
         }
     }
 
@@ -197,6 +214,7 @@ impl AgentKind {
             AgentKind::Codex => AgentChatAgent::Codex,
             AgentKind::Opencode => AgentChatAgent::Opencode,
             AgentKind::Antigravity => AgentChatAgent::Antigravity,
+            AgentKind::MinimaxCode => AgentChatAgent::MinimaxCode,
         }
     }
 }

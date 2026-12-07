@@ -12,12 +12,12 @@ use gpui::{
     TextAlign, TextStyleRefinement, WeakEntity,
 };
 
+use ade_actions::editor::{MoveDown, MoveUp};
 use settings::{
     ActivityBarIconSize, CenteredPaddingSettings, CodeFade, ContextTokens, DelayMs, FontSize,
     FontWeightContent, InactiveOpacity, MinimumContrast, PixelSetting,
 };
 use ui::prelude::*;
-use ade_actions::editor::{MoveDown, MoveUp};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NumberFieldMode {

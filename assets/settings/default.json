@@ -130,15 +130,13 @@
     "default_permission": {
       "claude_code": "bypass",
       "codex": "full_access",
-      "opencode": "full_access",
-      "antigravity": "auto",
+      "minimax_code": "full_access",
     },
     // Agents shown in the new chat menu and in Continue Saved Chat.
     "agents": {
       "claude_code": true,
       "codex": true,
-      "opencode": true,
-      "antigravity": true,
+      "minimax_code": true,
     },
     // "queue" waits for the agent to finish; "steer" sends the message right away.
     "while_working": "queue",
@@ -149,7 +147,7 @@
     "claude_in_chrome": true,
     // How the Git panel writes commit messages.
     "commit_message": {
-      // "claude_code", "codex", "opencode" or "antigravity". When unset, the first installed agent.
+      // "claude_code", "codex" or "minimax_code". When unset, the first installed agent.
       "agent": null,
       // When unset, a small, fast model.
       "model": null,

@@ -1157,29 +1157,34 @@ pub struct AgentChatCommitMessageContent {
 
 #[with_fallible_options]
 #[derive(
-    Clone,
-    Copy,
-    Debug,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    MergeFrom,
-    Default,
-    PartialEq,
-    Eq,
-    strum::VariantArray,
-    strum::VariantNames,
+    Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq, Eq,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum AgentChatAgent {
     #[default]
     Automatic,
-    #[strum(serialize = "Claude Code")]
     ClaudeCode,
     Codex,
-    #[strum(serialize = "OpenCode")]
+    /// Hidden: still read from settings, but treated as `automatic`.
     Opencode,
+    /// Hidden: still read from settings, but treated as `automatic`.
     Antigravity,
+    MinimaxCode,
+}
+
+// Written by hand so the settings dropdown leaves out the hidden agents.
+impl strum::VariantArray for AgentChatAgent {
+    const VARIANTS: &'static [Self] = &[
+        Self::Automatic,
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::MinimaxCode,
+    ];
+}
+
+impl strum::VariantNames for AgentChatAgent {
+    const VARIANTS: &'static [&'static str] =
+        &["Automatic", "Claude Code", "Codex", "MiniMax Code"];
 }
 
 #[with_fallible_options]
@@ -1193,6 +1198,8 @@ pub struct AgentChatDefaultPermissionContent {
     pub opencode: Option<OpencodePermissionDefault>,
     /// Default: "auto"
     pub antigravity: Option<AntigravityPermissionDefault>,
+    /// Default: "full_access"
+    pub minimax_code: Option<MinimaxCodePermissionDefault>,
 }
 
 #[with_fallible_options]
@@ -1206,6 +1213,8 @@ pub struct AgentChatAgentsContent {
     pub opencode: Option<bool>,
     /// Default: true
     pub antigravity: Option<bool>,
+    /// Default: true
+    pub minimax_code: Option<bool>,
 }
 
 #[with_fallible_options]
@@ -1336,6 +1345,29 @@ pub enum AntigravityPermissionDefault {
     #[default]
     Auto,
     #[strum(serialize = "Full Access")]
+    FullAccess,
+}
+
+#[with_fallible_options]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    Default,
+    PartialEq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MinimaxCodePermissionDefault {
+    Ask,
+    Auto,
+    #[strum(serialize = "Full Access")]
+    #[default]
     FullAccess,
 }
 

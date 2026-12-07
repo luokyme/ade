@@ -1,0 +1,34 @@
+[package]
+name = "ade_relay"
+description = "Relay that connects the Ade chat host to its mobile web client"
+edition.workspace = true
+version = "0.1.0"
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ade-relay"
+path = "src/main.rs"
+
+[dependencies]
+aes-gcm.workspace = true
+anyhow.workspace = true
+async-tungstenite = { workspace = true, features = ["tokio-runtime"] }
+base64.workspace = true
+env_logger.workspace = true
+futures.workspace = true
+hkdf.workspace = true
+log.workspace = true
+p256 = { workspace = true, features = ["ecdh", "ecdsa"] }
+rand.workspace = true
+rand_core = { version = "0.6", features = ["getrandom"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls.workspace = true
+webpki-roots.workspace = true

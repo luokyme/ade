@@ -13,6 +13,7 @@ pub static ANTIGRAVITY: AcpAgent = AcpAgent {
     searched: "searched PATH, ~/.local/bin, /opt/homebrew/bin and /usr/local/bin; \
                set AGY_EXECUTABLE to override",
     update_args: &["update"],
+    mode_option: "mode",
     modes: &[
         (PermissionMode::Ask, "default"),
         (PermissionMode::AcceptEdits, "accept-edits"),

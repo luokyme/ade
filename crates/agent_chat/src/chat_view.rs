@@ -14,6 +14,8 @@ mod search;
 mod side_pane;
 mod todo_panel;
 
+pub(crate) use attachments::stage_image_bytes;
+
 use crate::{
     AgentChatSettings, MoveChatToPanel, MoveChatToTab, RenameChat, Send, SendAlternate, Stop,
     SubmitAnswer,
@@ -22,7 +24,10 @@ use crate::{
         mix, page, text_faint, ui, wash, working_animation,
     },
     model_picker::{ModelPicker, Selection, agent_icon},
-    session::{AgentSession, AgentStore, Entry, PendingQuestion, Prompt, ToolEntry, ToolStatus},
+    session::{
+        AgentSession, AgentStore, ChatReference, Entry, PendingQuestion, Prompt, ToolEntry,
+        ToolStatus,
+    },
     slash_commands::{CommandToken, app_command_for_text},
     usage_rings::{ContextCard, UsageCard, context_chip, usage_chip},
 };
@@ -180,6 +185,8 @@ pub struct ChatView {
     command_menu: Option<completion::CompletionMenu>,
     mention_results: Vec<completion::MentionItem>,
     _mention_search: Task<()>,
+    composer_chat_references: Vec<ChatReference>,
+    loading_chat_references: bool,
     composer_skills: Vec<agent_harness::SkillRef>,
     attachments: Vec<std::path::PathBuf>,
     lightbox: Option<image_viewer::Lightbox>,
@@ -256,7 +263,7 @@ impl ChatView {
         let composer = cx.new(|cx| {
             let mut editor = Editor::auto_height(1, 10, window, cx);
             editor.set_placeholder_text(
-                &t!("Ask the agent. @ for files, / for commands"),
+                &t!("Ask the agent. @ for files, # for chats, / for commands"),
                 window,
                 cx,
             );
@@ -374,6 +381,8 @@ impl ChatView {
             command_menu: None,
             mention_results: Vec::new(),
             _mention_search: Task::ready(()),
+            composer_chat_references: Vec::new(),
+            loading_chat_references: false,
             composer_skills: Vec::new(),
             attachments: Vec::new(),
             lightbox: None,
@@ -839,7 +848,10 @@ impl ChatView {
 
     fn submit(&mut self, alternate: bool, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).text(cx);
-        if self.session.read(cx).is_deleted() || self.staging_count > 0 {
+        if self.session.read(cx).is_deleted()
+            || self.staging_count > 0
+            || self.loading_chat_references
+        {
             return;
         }
         if text.trim().is_empty() && self.attachments.is_empty() {
@@ -850,16 +862,22 @@ impl ChatView {
             }
             return;
         }
+        if self.load_chat_references(&text, alternate, window, cx) {
+            return;
+        }
+        let chat_references = std::mem::take(&mut self.composer_chat_references);
         self.composer
             .update(cx, |editor, cx| editor.clear(window, cx));
-        if self.attachments.is_empty()
+        if chat_references.is_empty()
+            && self.attachments.is_empty()
             && self.editing_queued.is_none()
             && let Some(command) = app_command_for_text(&text, &self.command_items(cx))
         {
             self.run_app_command(command, window, cx);
             return;
         }
-        if self.attachments.is_empty()
+        if chat_references.is_empty()
+            && self.attachments.is_empty()
             && self.editing_queued.is_none()
             && self.redirect_hidden_command(&text, window, cx)
         {
@@ -870,6 +888,7 @@ impl ChatView {
             .filter(|skill| text.contains(&format!("${}", skill.name)))
             .collect();
         let prompt = Prompt {
+            chat_references,
             text,
             attachments: std::mem::take(&mut self.attachments),
             skills,
@@ -5288,6 +5307,79 @@ mod tests {
         cx.simulate_click(point(px(4.), px(4.)), gpui::Modifiers::none());
         cx.run_until_parked();
         assert!(!view.read_with(cx, |view, _| view.model_picker.is_deployed()));
+    }
+
+    #[gpui::test]
+    async fn chat_references_search_and_send_history(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+        });
+        bind_composer_keys(cx);
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        let project = project::Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (session, source) = store.update(cx, |store, cx| {
+            store.skip_plan_usage();
+            let root = directory.path();
+            let current = store.create_session(AgentKind::Claude, root.into(), cx);
+            let source = store.create_session(AgentKind::Codex, root.into(), cx);
+            let id = source.read(cx).metadata().id.clone();
+            store.rename_session(&id, "部署记录".into(), cx);
+            let other = store.create_session(AgentKind::Claude, root.into(), cx);
+            let id = other.read(cx).metadata().id.clone();
+            store.rename_session(&id, "数据库设计".into(), cx);
+            store.create_session(AgentKind::Claude, root.join("elsewhere"), cx);
+            (current, source)
+        });
+        crate::session::tests::feed_user(&source, "哪个端口？", cx);
+        crate::session::tests::feed_events(&source, vec![text("使用 8080。")], cx);
+        crate::session::tests::enqueue(&session, "draft", cx);
+        let queued = session.read_with(cx, |session, _| session.queue()[0].id);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ChatView::new(
+                session.clone(),
+                store,
+                project,
+                WeakEntity::new_invalid(),
+                window,
+                cx,
+            )
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.edit_queued(queued, window, cx);
+            view.composer
+                .update(cx, |editor, cx| editor.clear(window, cx));
+        });
+        cx.simulate_input("#");
+        cx.run_until_parked();
+        let mut titles = matches(&view, cx);
+        titles.sort();
+        assert_eq!(titles, ["数据库设计", "部署记录"]);
+        cx.simulate_input("部署");
+        cx.run_until_parked();
+        assert_eq!(matches(&view, cx), ["部署记录"]);
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("继续验证");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        session.read_with(cx, |session, _| {
+            let prompt = &session.queue()[0].prompt;
+            assert_eq!(prompt.text, "#「部署记录」 继续验证");
+            let sent = prompt.model_text();
+            assert!(sent.contains("哪个端口？"));
+            assert!(sent.contains("使用 8080。"));
+            assert!(sent.ends_with(&prompt.text));
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.edit_queued(queued, window, cx);
+            view.composer
+                .update(cx, |editor, cx| editor.set_text("继续验证", window, cx));
+            view.send(&Send, window, cx);
+        });
+        session.read_with(cx, |session, _| {
+            assert_eq!(session.queue()[0].prompt.model_text(), "继续验证");
+        });
     }
 
     #[gpui::test]

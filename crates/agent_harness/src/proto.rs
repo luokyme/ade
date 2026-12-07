@@ -7,6 +7,7 @@ pub enum HarnessId {
     Codex,
     Opencode,
     Antigravity,
+    MinimaxCode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -65,6 +66,7 @@ impl PermissionMode {
             HarnessId::Opencode | HarnessId::Antigravity => {
                 &[Self::Ask, Self::AcceptEdits, Self::Auto, Self::FullAccess]
             }
+            HarnessId::MinimaxCode => &[Self::Ask, Self::Auto, Self::FullAccess],
         }
     }
 

@@ -1,6 +1,6 @@
 use crate::{
-    AgentEvent, BackgroundTaskInfo, BackgroundTaskKind, DoneStatus, HarnessId, TodoItem, TodoStatus,
-    ToolCall,
+    AgentEvent, BackgroundTaskInfo, BackgroundTaskKind, DoneStatus, HarnessId, TodoItem,
+    TodoStatus, ToolCall,
 };
 use i18n::{SharedString, t};
 use serde_json::Value;
@@ -430,8 +430,7 @@ impl Normalizer {
                             .entry(task.to_owned())
                             .or_insert_with(|| tool.to_owned());
                         self.spawn_tool_ids.insert(spawn.clone());
-                        self.spawn_by_tool_id
-                            .insert(tool.to_owned(), spawn.clone());
+                        self.spawn_by_tool_id.insert(tool.to_owned(), spawn.clone());
                     }
                     return vec![AgentEvent::TaskStarted {
                         task_id: task.to_owned(),
@@ -991,7 +990,9 @@ mod tests {
         assert_eq!(usage.windows[0].label, "Session");
         assert!((usage.windows[0].used_fraction - 0.16).abs() < 1e-6);
         assert_eq!(
-            usage.windows[1].resets_at.map(|resets_at| resets_at.timestamp()),
+            usage.windows[1]
+                .resets_at
+                .map(|resets_at| resets_at.timestamp()),
             Some(1795770000)
         );
 
@@ -1180,7 +1181,10 @@ mod tests {
         .expect("parses");
         assert!(matches!(
             &norm.normalize(started, false)[..],
-            [AgentEvent::TaskStarted { kind: BackgroundTaskKind::Agent, .. }]
+            [AgentEvent::TaskStarted {
+                kind: BackgroundTaskKind::Agent,
+                ..
+            }]
         ));
         let send = crate::claude::wire::parse_frame(
             r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_send","name":"SendMessage","input":{"to":"a20b2336","message":"Also read the rebuild.","summary":"s"}}]}}"#,
@@ -1450,7 +1454,9 @@ mod tests {
         let mut events =
             |line: &str| norm.normalize(crate::claude::wire::parse_frame(line).unwrap(), false);
         assert_eq!(
-            events(r#"{"type":"system","subtype":"task_started","task_id":"bg1","tool_use_id":"toolu_bash","task_type":"local_bash","description":"Run the test suite"}"#),
+            events(
+                r#"{"type":"system","subtype":"task_started","task_id":"bg1","tool_use_id":"toolu_bash","task_type":"local_bash","description":"Run the test suite"}"#
+            ),
             vec![AgentEvent::TaskStarted {
                 task_id: "bg1".into(),
                 tool_use_id: Some("toolu_bash".into()),
@@ -1459,7 +1465,9 @@ mod tests {
             }]
         );
         assert_eq!(
-            events(r#"{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"toolu_agent","task_type":"local_agent","subagent_type":"Explore"}"#),
+            events(
+                r#"{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"toolu_agent","task_type":"local_agent","subagent_type":"Explore"}"#
+            ),
             vec![AgentEvent::TaskStarted {
                 task_id: "a1".into(),
                 tool_use_id: Some("toolu_agent".into()),
@@ -1467,7 +1475,9 @@ mod tests {
                 description: "Explore".into(),
             }]
         );
-        assert!(events(r#"{"type":"system","subtype":"task_started","tool_use_id":"x"}"#).is_empty());
+        assert!(
+            events(r#"{"type":"system","subtype":"task_started","tool_use_id":"x"}"#).is_empty()
+        );
         assert!(
             events(r#"{"type":"system","subtype":"task_notification","task_id":"bg1","status":"running"}"#)
                 .is_empty()
@@ -1573,10 +1583,7 @@ mod tests {
         let frame = crate::claude::wire::parse_frame(init).unwrap();
         assert_eq!(norm.normalize(frame, false).len(), 1, "first init");
         let frame = crate::claude::wire::parse_frame(init).unwrap();
-        assert!(
-            norm.normalize(frame, false).is_empty(),
-            "wake init deduped"
-        );
+        assert!(norm.normalize(frame, false).is_empty(), "wake init deduped");
         let result = r#"{"type":"result","subtype":"success","session_id":"s1"}"#;
         let frame = crate::claude::wire::parse_frame(result).unwrap();
         let events = norm.normalize(frame, false);
@@ -1599,7 +1606,10 @@ mod tests {
             |line: &str| norm.normalize(crate::claude::wire::parse_frame(line).unwrap(), false);
         let compacting =
             r#"{"type":"system","subtype":"status","status":"compacting","session_id":"s1"}"#;
-        assert_eq!(events(compacting), vec![AgentEvent::Compacting { active: true }]);
+        assert_eq!(
+            events(compacting),
+            vec![AgentEvent::Compacting { active: true }]
+        );
         assert!(events(compacting).is_empty(), "repeated status is ignored");
         assert_eq!(
             events(
@@ -1615,8 +1625,10 @@ mod tests {
                 .is_empty()
         );
         assert!(
-            events(r#"{"type":"system","subtype":"status","status":"requesting","session_id":"s1"}"#)
-                .is_empty()
+            events(
+                r#"{"type":"system","subtype":"status","status":"requesting","session_id":"s1"}"#
+            )
+            .is_empty()
         );
         assert_eq!(
             events(

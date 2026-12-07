@@ -276,7 +276,8 @@ pub fn permission_label(mode: crate::PermissionMode, harness: crate::HarnessId) 
             crate::HarnessId::ClaudeCode => t!("Bypass"),
             crate::HarnessId::Codex
             | crate::HarnessId::Opencode
-            | crate::HarnessId::Antigravity => t!("Full access"),
+            | crate::HarnessId::Antigravity
+            | crate::HarnessId::MinimaxCode => t!("Full access"),
         },
     }
 }
@@ -298,6 +299,9 @@ pub fn permission_description(
         (PermissionMode::Auto, HarnessId::Opencode) => {
             t!("Follows your OpenCode permission settings")
         }
+        (PermissionMode::Auto, HarnessId::MinimaxCode) => {
+            t!("Follows your MiniMax Code permission settings")
+        }
         (PermissionMode::Auto, HarnessId::Antigravity) => {
             t!("Approves edits and safe commands, asks before risky ones")
         }
@@ -306,7 +310,10 @@ pub fn permission_description(
         (PermissionMode::ApproveForMe, _) => t!("An automatic reviewer answers approval requests"),
         (PermissionMode::FullAccess, HarnessId::ClaudeCode) => t!("Skips every permission check"),
         (PermissionMode::FullAccess, HarnessId::Codex) => t!("No sandbox and no approval requests"),
-        (PermissionMode::FullAccess, HarnessId::Opencode | HarnessId::Antigravity) => {
+        (
+            PermissionMode::FullAccess,
+            HarnessId::Opencode | HarnessId::Antigravity | HarnessId::MinimaxCode,
+        ) => {
             t!("Never asks for permission")
         }
     }

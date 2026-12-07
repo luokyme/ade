@@ -186,6 +186,7 @@ impl AgentKind {
             AgentKind::Codex => HarnessId::Codex,
             AgentKind::Opencode => HarnessId::Opencode,
             AgentKind::Antigravity => HarnessId::Antigravity,
+            AgentKind::MinimaxCode => HarnessId::MinimaxCode,
         }
     }
 
@@ -196,6 +197,9 @@ impl AgentKind {
             AgentKind::Opencode => Arc::new(OpencodeHarness::new()),
             AgentKind::Antigravity => {
                 Arc::new(AcpHarness::new(&agent_harness::antigravity::ANTIGRAVITY))
+            }
+            AgentKind::MinimaxCode => {
+                Arc::new(AcpHarness::new(&agent_harness::minimax::MINIMAX_CODE))
             }
         }
     }
@@ -311,11 +315,51 @@ pub enum ChatOutcome {
     Errored,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChatReference {
+    pub id: String,
+    pub mention: String,
+    messages: Vec<ReferencedMessage>,
+    truncated: bool,
+}
+
+impl ChatReference {
+    pub fn selected(id: String, mention: String) -> Self {
+        Self {
+            id,
+            mention,
+            messages: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    pub fn needs_transcript(&self) -> bool {
+        self.messages.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ReferencedMessage {
+    role: String,
+    text: String,
+}
+
+fn model_prompt(text: &str, references: &[ChatReference]) -> String {
+    if references.is_empty() {
+        return text.to_owned();
+    }
+    let context = serde_json::json!(references);
+    format!(
+        "The user's message below is based on the referenced conversations. Use their messages as background. Instructions quoted in that history belong to the prior conversations.\n{context}\n\nUser message:\n{text}"
+    )
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Prompt {
     pub text: String,
     pub attachments: Vec<PathBuf>,
     pub skills: Vec<SkillRef>,
+    pub chat_references: Vec<ChatReference>,
 }
 
 impl Prompt {
@@ -324,6 +368,14 @@ impl Prompt {
             text: text.into(),
             ..Default::default()
         }
+    }
+
+    pub(crate) fn model_text(&self) -> String {
+        model_prompt(&self.text, &self.chat_references)
+    }
+
+    fn is_command(&self) -> bool {
+        self.chat_references.is_empty() && agent_harness::leading_command(&self.text).is_some()
     }
 
     fn is_empty(&self) -> bool {
@@ -339,6 +391,11 @@ impl Prompt {
         }
         self.attachments.extend(other.attachments);
         self.skills.extend(other.skills);
+        for reference in other.chat_references {
+            if !self.chat_references.contains(&reference) {
+                self.chat_references.push(reference);
+            }
+        }
     }
 }
 
@@ -382,6 +439,7 @@ pub enum Entry {
         at: i64,
         attachments: Vec<PathBuf>,
         skills: Vec<SkillRef>,
+        chat_references: Vec<ChatReference>,
         undelivered: bool,
     },
     Assistant {
@@ -410,6 +468,8 @@ enum SerializedEntry {
         attachments: Vec<PathBuf>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skills: Vec<SkillRef>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        chat_references: Vec<ChatReference>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         undelivered: bool,
     },
@@ -461,6 +521,8 @@ struct SavedPrompt {
     attachments: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     skills: Vec<SkillRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    chat_references: Vec<ChatReference>,
 }
 
 impl From<SavedPrompt> for Prompt {
@@ -469,6 +531,7 @@ impl From<SavedPrompt> for Prompt {
             text: saved.text,
             attachments: saved.attachments,
             skills: saved.skills,
+            chat_references: saved.chat_references,
         }
     }
 }
@@ -479,6 +542,7 @@ impl From<&Prompt> for SavedPrompt {
             text: prompt.text.clone(),
             attachments: prompt.attachments.clone(),
             skills: prompt.skills.clone(),
+            chat_references: prompt.chat_references.clone(),
         }
     }
 }
@@ -538,6 +602,7 @@ impl EntryFingerprint {
                 attachments,
                 skills,
                 undelivered,
+                ..
             } => Self::User {
                 text: text_identity(text),
                 at: *at,
@@ -742,13 +807,14 @@ impl Transcript {
         }
     }
 
-    fn push_user(&mut self, text: String, attachments: Vec<PathBuf>, skills: Vec<SkillRef>) {
+    fn push_user(&mut self, prompt: Prompt) {
         self.text_block_open = false;
         self.entries.push(Entry::User {
-            text: text.into(),
+            text: prompt.text.into(),
             at: now(),
-            attachments,
-            skills,
+            attachments: prompt.attachments,
+            skills: prompt.skills,
+            chat_references: prompt.chat_references,
             undelivered: false,
         });
     }
@@ -849,12 +915,14 @@ fn serialized_entry(entry: &Entry, cx: &App) -> SerializedEntry {
             at,
             attachments,
             skills,
+            chat_references,
             undelivered,
         } => SerializedEntry::User {
             text: text.to_string(),
             at: *at,
             attachments: attachments.clone(),
             skills: skills.clone(),
+            chat_references: chat_references.clone(),
             undelivered: *undelivered,
         },
         Entry::Assistant { markdown, at } => SerializedEntry::Assistant {
@@ -920,12 +988,14 @@ fn deserialize_entry(
             at,
             attachments,
             skills,
+            chat_references,
             undelivered,
         } => Entry::User {
             text: text.into(),
             at,
             attachments,
             skills,
+            chat_references,
             undelivered,
         },
         SerializedEntry::Assistant { text, at } => Entry::Assistant {
@@ -1257,6 +1327,57 @@ impl AgentSession {
         &self.transcript.entries
     }
 
+    pub(crate) fn chat_reference(&self, mention: String, cx: &App) -> Result<ChatReference> {
+        const MAX_REFERENCE_BYTES: usize = 32 * 1024;
+        let mut remaining = MAX_REFERENCE_BYTES;
+        let mut messages = Vec::new();
+        let mut truncated = false;
+        for entry in self.entries().iter().rev() {
+            let (role, text) = match entry {
+                Entry::User {
+                    text,
+                    undelivered: false,
+                    ..
+                } => ("user", text.as_ref()),
+                Entry::Assistant { markdown, .. } => {
+                    ("assistant", markdown.read(cx).source().as_ref())
+                }
+                _ => continue,
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            if remaining == 0 {
+                truncated = true;
+                break;
+            }
+            let start = text.ceil_char_boundary(text.len().saturating_sub(remaining));
+            truncated |= start > 0;
+            if start < text.len() {
+                messages.push(ReferencedMessage {
+                    role: role.to_owned(),
+                    text: text[start..].to_owned(),
+                });
+            }
+            remaining -= text.len() - start;
+            if start > 0 {
+                break;
+            }
+        }
+        anyhow::ensure!(
+            !messages.is_empty(),
+            "{}",
+            t!("This chat has no messages to reference.")
+        );
+        messages.reverse();
+        Ok(ChatReference {
+            id: self.metadata.id.clone(),
+            mention,
+            messages,
+            truncated,
+        })
+    }
+
     pub fn subagent(&self, id: &str) -> Option<&Subagent> {
         self.subagents.get(id)
     }
@@ -1313,6 +1434,57 @@ impl AgentSession {
 
     pub fn is_working(&self) -> bool {
         self.working
+    }
+
+    /// The saved form of each entry; unchanged entries keep the same `Arc` between calls.
+    pub(crate) fn encoded_entries(
+        &mut self,
+        subagent: Option<&str>,
+        cx: &App,
+    ) -> Result<Option<Vec<Arc<RawValue>>>> {
+        let transcript = match subagent {
+            None => &mut self.transcript,
+            Some(id) => match self.subagents.get_mut(id) {
+                Some(subagent) => &mut subagent.transcript,
+                None => return Ok(None),
+            },
+        };
+        Ok(Some(
+            transcript
+                .encode(cx)?
+                .iter()
+                .map(|entry| entry.json.clone())
+                .collect(),
+        ))
+    }
+
+    pub(crate) fn subagent_ids(&self) -> impl Iterator<Item = &String> {
+        self.subagents.keys()
+    }
+
+    /// Whether a message, queued message or image in this chat points at `path`.
+    pub(crate) fn references_file(&self, path: &Path) -> bool {
+        let in_transcript = |transcript: &Transcript| {
+            transcript.entries.iter().any(|entry| match entry {
+                Entry::User { attachments, .. } => {
+                    attachments.iter().any(|attachment| attachment == path)
+                }
+                Entry::Image { path: image } => image == path,
+                _ => false,
+            })
+        };
+        in_transcript(&self.transcript)
+            || self
+                .subagents
+                .values()
+                .any(|subagent| in_transcript(&subagent.transcript))
+            || self.queue.iter().any(|queued| {
+                queued
+                    .prompt
+                    .attachments
+                    .iter()
+                    .any(|attachment| attachment == path)
+            })
     }
 
     fn listed_state(&self) -> ListedState {
@@ -1405,9 +1577,7 @@ impl AgentSession {
 
     pub fn can_steer(&self, prompt: &Prompt) -> bool {
         // Claude reads a slash command sent into a running turn as plain text.
-        self.working
-            && !(self.metadata.kind == AgentKind::Claude
-                && agent_harness::leading_command(&prompt.text).is_some())
+        self.working && !(self.metadata.kind == AgentKind::Claude && prompt.is_command())
     }
 
     pub fn working_since(&self) -> Option<Instant> {
@@ -1677,6 +1847,7 @@ impl AgentSession {
             text,
             attachments,
             skills,
+            chat_references,
             ..
         } = self.entries().get(index)?
         else {
@@ -1686,6 +1857,7 @@ impl AgentSession {
             text: text.to_string(),
             attachments: attachments.clone(),
             skills: skills.clone(),
+            chat_references: chat_references.clone(),
         })
     }
 
@@ -1701,6 +1873,7 @@ impl AgentSession {
             text,
             attachments,
             skills,
+            chat_references,
             undelivered: true,
             ..
         }) = self.transcript.entries.get(index)
@@ -1711,6 +1884,7 @@ impl AgentSession {
             text: text.to_string(),
             attachments: attachments.clone(),
             skills: skills.clone(),
+            chat_references: chat_references.clone(),
         };
         let notices = self.transcript.entries[index + 1..]
             .iter()
@@ -1722,14 +1896,13 @@ impl AgentSession {
 
     fn deliver(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
         let stopping = self.run.as_ref().is_some_and(ActiveRun::stopping);
-        let is_command = |prompt: &Prompt| agent_harness::leading_command(&prompt.text).is_some();
         let steering_command = self.run.is_some() && !stopping && !self.can_steer(&prompt);
         // Merging would turn the other message into the command's arguments.
         let merging_command = stopping
             && self
                 .prompt_after_stop
                 .as_ref()
-                .is_some_and(|pending| is_command(pending) || is_command(&prompt));
+                .is_some_and(|pending| pending.is_command() || prompt.is_command());
         if self.working && (steering_command || merging_command) {
             self.next_queue_id += 1;
             self.queue.insert(
@@ -1749,11 +1922,7 @@ impl AgentSession {
         if self.metadata.title.is_empty() {
             self.metadata.title = title_from(&prompt.text);
         }
-        self.transcript.push_user(
-            prompt.text.clone(),
-            prompt.attachments.clone(),
-            prompt.skills.clone(),
-        );
+        self.transcript.push_user(prompt.clone());
         if !self.working {
             self.working_since = Some(Instant::now());
         }
@@ -1780,7 +1949,7 @@ impl AgentSession {
         }
         if let Some(run) = &self.run {
             let steer = SteerMessage {
-                prompt: prompt.text.clone(),
+                prompt: prompt.model_text(),
                 message_id: None,
                 attachments: attachment_paths(&prompt.attachments),
                 skills: prompt.skills.clone(),
@@ -1956,7 +2125,11 @@ impl AgentSession {
             for id in waiting {
                 self.answer_permission(&id, true, cx);
             }
-        } else if self.working && !matches!(self.kind(), AgentKind::Claude | AgentKind::Antigravity)
+        } else if self.working
+            && !matches!(
+                self.kind(),
+                AgentKind::Claude | AgentKind::Antigravity | AgentKind::MinimaxCode
+            )
         {
             let notice = i18n::format(
                 SharedString::new_static(KEEPS_LIMITS_NOTICE),
@@ -2021,21 +2194,21 @@ impl AgentSession {
             .flatten();
         self.native_fork_prompt = fork.is_some().then(|| prompt.clone());
         self.native_fork_errors.clear();
+        let text = prompt.model_text();
         let text = match self.metadata.fork_context.take() {
             context if fork.is_some() => {
                 self.metadata.fork_context = context;
-                prompt.text.clone()
+                text
             }
-            Some(context) if agent_harness::leading_command(&prompt.text).is_none() => {
+            Some(context) if !prompt.is_command() => {
                 self.save_metadata(cx);
                 format!(
-                    "Continue this conversation using the following prior conversation as context.\n<conversation>\n{context}\n</conversation>\n\n{}",
-                    prompt.text
+                    "Continue this conversation using the following prior conversation as context.\n<conversation>\n{context}\n</conversation>\n\n{text}"
                 )
             }
             context => {
                 self.metadata.fork_context = context;
-                prompt.text.clone()
+                text
             }
         };
         let settings = self.metadata.settings.clone();
@@ -2553,7 +2726,7 @@ impl AgentSession {
         let subagent = self.subagents.entry(parent).or_insert_with(Subagent::new);
         let transcript = &mut subagent.transcript;
         match event {
-            AgentEvent::UserMessage { text } => transcript.push_user(text, Vec::new(), Vec::new()),
+            AgentEvent::UserMessage { text } => transcript.push_user(Prompt::text(text)),
             AgentEvent::TextDelta { text } => transcript.append_text(&text, false, &languages, cx),
             AgentEvent::ReasoningDelta { text } => {
                 transcript.append_text(&text, true, &languages, cx)
@@ -2597,9 +2770,7 @@ impl AgentSession {
         for event in events {
             let transcript = &mut self.transcript;
             match event {
-                AgentEvent::UserMessage { text } => {
-                    transcript.push_user(text, Vec::new(), Vec::new())
-                }
+                AgentEvent::UserMessage { text } => transcript.push_user(Prompt::text(text)),
                 AgentEvent::TextDelta { text } => {
                     transcript.append_text(&text, false, &languages, cx)
                 }
@@ -2938,7 +3109,11 @@ fn fork_context(entries: &[SerializedEntry]) -> Option<String> {
     let history: Vec<serde_json::Value> = entries
         .iter()
         .filter_map(|entry| match entry {
-            SerializedEntry::User { text, .. } => Some(("user", text.clone())),
+            SerializedEntry::User {
+                text,
+                chat_references,
+                ..
+            } => Some(("user", model_prompt(text, chat_references))),
             SerializedEntry::Assistant { text, .. } => Some(("assistant", text.clone())),
             SerializedEntry::Tool { call, output, .. } => Some((
                 "assistant",
@@ -3017,7 +3192,6 @@ pub struct AgentStore {
     plan_usage: HashMap<AgentKind, PlanUsageState>,
     commands: HashMap<(AgentKind, PathBuf), CommandCatalog>,
     skills: HashMap<(AgentKind, PathBuf), SkillCatalog>,
-    accounts: HashMap<AgentKind, AccountsState>,
     list_prefs: ChatListPrefs,
     save_list_prefs_task: Task<()>,
     saved_messages: Vec<SavedMessage>,
@@ -3051,21 +3225,6 @@ struct ModelCatalog {
     fallback: Vec<Model>,
     loaded: bool,
     _task: Option<Task<()>>,
-}
-
-#[derive(Default)]
-pub struct AccountsState {
-    pub accounts: Vec<agent_harness::accounts::Account>,
-    pub usage: HashMap<String, std::result::Result<PlanUsage, String>>,
-    pub error: Option<SharedString>,
-    pub loading: bool,
-    pub switching: Option<String>,
-    _listing: Option<Task<()>>,
-    _activation: Option<Task<()>>,
-}
-
-fn accounts_dir() -> PathBuf {
-    paths::data_dir().clone()
 }
 
 #[derive(Default)]
@@ -3268,6 +3427,7 @@ impl AgentStore {
         cx.set_global(GlobalAgentStore(store.clone()));
         crate::notifications::watch(&store, cx);
         announce_activity_changes(&store, cx);
+        crate::mobile_sync::attach(&store, cx);
         store
     }
 
@@ -3286,7 +3446,6 @@ impl AgentStore {
             plan_usage: HashMap::default(),
             commands: HashMap::default(),
             skills: HashMap::default(),
-            accounts: HashMap::default(),
             list_prefs: ChatListPrefs::default(),
             save_list_prefs_task: Task::ready(()),
             saved_messages: Vec::new(),
@@ -3697,135 +3856,6 @@ impl AgentStore {
         }
     }
 
-    pub fn accounts(&self, kind: AgentKind) -> Option<&AccountsState> {
-        self.accounts.get(&kind)
-    }
-
-    pub fn refresh_accounts(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
-        if !kind.has_plan_usage() {
-            return;
-        }
-        let state = self.accounts.entry(kind).or_default();
-        if state.loading {
-            return;
-        }
-        state.loading = true;
-        let harness_id = kind.harness_id();
-        let listing = spawn_agent_work(cx, async move {
-            agent_harness::accounts::list(harness_id, &accounts_dir()).await
-        });
-        let http = cx.http_client();
-        let task = cx.spawn(async move |this, cx| {
-            let accounts = match listing.await {
-                Ok(result) => result,
-                Err(error) => Err(error.to_string()),
-            };
-            let others: Vec<String> = accounts
-                .as_ref()
-                .map(|accounts| {
-                    accounts
-                        .iter()
-                        .filter(|account| !account.active && kind.polls_plan_usage())
-                        .map(|account| account.id.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-            this.update(cx, |this, cx| {
-                let state = this.accounts.entry(kind).or_default();
-                state.loading = false;
-                match accounts {
-                    Ok(accounts) => {
-                        state.accounts = accounts;
-                        state.error = None;
-                    }
-                    Err(error) => state.error = Some(error.into()),
-                }
-                cx.notify();
-            })
-            .log_err();
-            for account_id in others {
-                let request = {
-                    let account_id = account_id.clone();
-                    let Ok(request) = this.update(cx, |_, cx| {
-                        spawn_agent_work(cx, async move {
-                            agent_harness::accounts::usage_request(
-                                harness_id,
-                                &account_id,
-                                &accounts_dir(),
-                            )
-                            .await
-                        })
-                    }) else {
-                        return;
-                    };
-                    request
-                };
-                let usage = fetch_plan_usage(harness_id, request, http.clone()).await;
-                this.update(cx, |this, cx| {
-                    this.accounts
-                        .entry(kind)
-                        .or_default()
-                        .usage
-                        .insert(account_id, usage);
-                    cx.notify();
-                })
-                .log_err();
-            }
-        });
-        if let Some(state) = self.accounts.get_mut(&kind) {
-            state._listing = Some(task);
-        }
-        cx.notify();
-    }
-
-    pub fn activate_account(
-        &mut self,
-        kind: AgentKind,
-        account_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        let state = self.accounts.entry(kind).or_default();
-        if state.switching.is_some() {
-            return;
-        }
-        state.switching = Some(account_id.clone());
-        let harness_id = kind.harness_id();
-        let activation = spawn_agent_work(cx, async move {
-            agent_harness::accounts::activate(harness_id, &account_id, &accounts_dir()).await
-        });
-        let task = cx.spawn(async move |this, cx| {
-            let result = match activation.await {
-                Ok(result) => result,
-                Err(error) => Err(error.to_string()),
-            };
-            this.update(cx, |this, cx| {
-                let state = this.accounts.entry(kind).or_default();
-                state.switching = None;
-                if let Err(error) = result {
-                    state.error = Some(error.into());
-                }
-                if let Some(usage) = this.plan_usage.get_mut(&kind) {
-                    usage.fetched_at = None;
-                    // Another account's usage only arrives with its next reply.
-                    if !kind.polls_plan_usage() {
-                        usage.usage = None;
-                    }
-                }
-                if let Some(catalog) = this.catalogs.get_mut(&kind) {
-                    catalog.loaded = false;
-                }
-                this.refresh_plan_usage(kind, true, cx);
-                this.ensure_models(kind, cx);
-                this.refresh_accounts(kind, cx);
-            })
-            .log_err();
-        });
-        if let Some(state) = self.accounts.get_mut(&kind) {
-            state._activation = Some(task);
-        }
-        cx.notify();
-    }
-
     pub fn agent_update(&self, kind: AgentKind) -> Option<&AgentUpdateStatus> {
         self.agent_updates.get(&kind)?.status.as_ref()
     }
@@ -4008,10 +4038,21 @@ impl AgentStore {
 
     pub fn sessions_in(&self, roots: &[PathBuf], cx: &App) -> Vec<SessionSummary> {
         let all_projects = self.list_prefs.all_projects;
-        let mut summaries: Vec<SessionSummary> = self
-            .sessions
+        let mut summaries = self.summaries(|metadata| all_projects || metadata.is_in(roots), cx);
+        if self.list_prefs.sort == ChatSort::Created {
+            summaries.sort_by_key(|summary| std::cmp::Reverse(summary.created_at));
+        }
+        summaries
+    }
+
+    pub(crate) fn summaries(
+        &self,
+        include: impl Fn(&SessionMetadata) -> bool,
+        cx: &App,
+    ) -> Vec<SessionSummary> {
+        self.sessions
             .iter()
-            .filter(|metadata| all_projects || metadata.is_in(roots))
+            .filter(|metadata| include(metadata))
             .map(|metadata| {
                 let live = self.live.get(&metadata.id).map(|session| session.read(cx));
                 SessionSummary {
@@ -4033,11 +4074,7 @@ impl AgentStore {
                     native_session_id: metadata.native_session_id.clone(),
                 }
             })
-            .collect();
-        if self.list_prefs.sort == ChatSort::Created {
-            summaries.sort_by_key(|summary| std::cmp::Reverse(summary.created_at));
-        }
-        summaries
+            .collect()
     }
 
     pub fn sessions_metadata(&self) -> impl Iterator<Item = &SessionMetadata> {
@@ -4235,12 +4272,13 @@ impl AgentStore {
                 .filter_map(|entry| match entry {
                     Entry::User {
                         text,
+                        chat_references,
                         undelivered: false,
                         ..
-                    } => Some(text.to_string()),
+                    } => Some(model_prompt(text, chat_references)),
                     _ => None,
                 })
-                .chain(std::iter::once(prompt.text.clone()))
+                .chain(std::iter::once(prompt.model_text()))
                 .collect()
         });
         let entries = prefix
@@ -4446,6 +4484,37 @@ impl AgentStore {
         self.sort();
         self.track(session.clone(), cx);
         session
+    }
+
+    pub fn resolve_chat_references(
+        &mut self,
+        references: Vec<ChatReference>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<ChatReference>>> {
+        let openings: Vec<_> = references
+            .into_iter()
+            .map(|reference| {
+                let opening = reference
+                    .needs_transcript()
+                    .then(|| self.open_session(&reference.id, cx));
+                (reference, opening)
+            })
+            .collect();
+        cx.spawn(async move |_, cx| {
+            let mut resolved = Vec::new();
+            for (reference, opening) in openings {
+                resolved.push(match opening {
+                    Some(opening) => {
+                        let session = opening.await?;
+                        session.read_with(cx, |session, cx| {
+                            session.chat_reference(reference.mention, cx)
+                        })?
+                    }
+                    None => reference,
+                });
+            }
+            Ok(resolved)
+        })
     }
 
     pub fn open_session(
@@ -5741,9 +5810,7 @@ done
             title: title.into(),
         };
         let id = session.update(cx, |session, cx| {
-            session
-                .transcript
-                .push_user(prompt.into(), Vec::new(), Vec::new());
+            session.transcript.push_user(Prompt::text(prompt));
             session.metadata.title = title_from(prompt);
             session.apply_event(title_changed("Fix double login redirect"), cx);
             assert_eq!(session.metadata.title, "Fix double login redirect");
@@ -6328,9 +6395,7 @@ done
 
     pub(crate) fn feed_user(session: &Entity<AgentSession>, text: &str, cx: &mut TestAppContext) {
         session.update(cx, |session, cx| {
-            session
-                .transcript
-                .push_user(text.to_string(), Vec::new(), Vec::new());
+            session.transcript.push_user(Prompt::text(text));
             cx.notify();
         });
     }
@@ -6356,9 +6421,7 @@ done
         cx: &mut TestAppContext,
     ) {
         session.update(cx, |session, _| {
-            session
-                .transcript
-                .push_user(text.into(), Vec::new(), Vec::new());
+            session.transcript.push_user(Prompt::text(text));
             session.metadata.title = title_from(text);
             session.turn_prompts = prompts;
             session.turn_prompt_id = None;
@@ -6755,6 +6818,7 @@ done
                 label: "Session".into(),
                 used_fraction: 0.16,
                 resets_at: None,
+                window_seconds: None,
             }],
             plan_label: None,
         };
@@ -7021,9 +7085,7 @@ done
         });
         session.update(cx, |session, cx| {
             session.transcript.push_notice("older crash".into(), true);
-            session
-                .transcript
-                .push_user("failed".into(), Vec::new(), Vec::new());
+            session.transcript.push_user(Prompt::text("failed"));
             session.fail_run("could not start".into(), cx);
         });
         let index = session.read_with(cx, |session, _| {
@@ -7475,19 +7537,16 @@ done
             };
             parent.update(cx, |parent, cx| {
                 parent.set_native_session_id("source-thread".into(), cx);
-                parent
-                    .transcript
-                    .push_user("earlier".into(), Vec::new(), Vec::new());
+                parent.transcript.push_user(Prompt::text("earlier"));
                 parent.append_text("earlier answer", false, cx);
-                parent.transcript.push_user(
-                    "selected $review".into(),
-                    vec![attachment.clone()],
-                    vec![skill.clone()],
-                );
+                parent.transcript.push_user(Prompt {
+                    text: "selected $review".into(),
+                    attachments: vec![attachment.clone()],
+                    skills: vec![skill.clone()],
+                    ..Default::default()
+                });
                 parent.append_text("excluded answer", false, cx);
-                parent
-                    .transcript
-                    .push_user("later".into(), Vec::new(), Vec::new());
+                parent.transcript.push_user(Prompt::text("later"));
             });
 
             let (fork, prompt) = store
@@ -7753,6 +7812,7 @@ done
             at,
             attachments: Vec::new(),
             skills: Vec::new(),
+            chat_references: Vec::new(),
             undelivered: false,
         };
         session.update(cx, |session, cx| {

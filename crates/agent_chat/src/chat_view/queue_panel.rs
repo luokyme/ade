@@ -60,14 +60,16 @@ impl ChatView {
     pub(super) fn edit_queued(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let draft = match self.editing_queued.take() {
             Some(edit) => {
-                self.session
-                    .update(cx, |session, cx| session.finish_queued_edit(edit.id, None, cx));
+                self.session.update(cx, |session, cx| {
+                    session.finish_queued_edit(edit.id, None, cx)
+                });
                 edit.draft
             }
             None => Prompt {
                 text: self.composer.read(cx).text(cx),
                 attachments: std::mem::take(&mut self.attachments),
                 skills: std::mem::take(&mut self.composer_skills),
+                chat_references: std::mem::take(&mut self.composer_chat_references),
             },
         };
         let Some(prompt) = self
@@ -94,8 +96,9 @@ impl ChatView {
         let Some(edit) = self.editing_queued.take() else {
             return;
         };
-        self.session
-            .update(cx, |session, cx| session.finish_queued_edit(edit.id, None, cx));
+        self.session.update(cx, |session, cx| {
+            session.finish_queued_edit(edit.id, None, cx)
+        });
         self.restore_draft(edit.draft, window, cx);
     }
 
@@ -168,6 +171,7 @@ impl ChatView {
             text: self.composer.read(cx).text(cx),
             attachments: std::mem::take(&mut self.attachments),
             skills: std::mem::take(&mut self.composer_skills),
+            chat_references: std::mem::take(&mut self.composer_chat_references),
         });
         self.set_composer_prompt(prompt, window, cx);
         window.focus(&self.composer.focus_handle(cx), cx);
@@ -179,6 +183,7 @@ impl ChatView {
             .update(cx, |editor, cx| editor.set_text(prompt.text, window, cx));
         self.attachments = prompt.attachments;
         self.composer_skills = prompt.skills;
+        self.composer_chat_references = prompt.chat_references;
     }
 
     pub(super) fn render_queue_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
@@ -332,10 +337,13 @@ impl ChatView {
                                     t!("Send now"),
                                     t!("Stop the agent and send this right away"),
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.session
-                                        .update(cx, |session, cx| session.send_queued_now(id, cx))
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.session.update(cx, |session, cx| {
+                                            session.send_queued_now(id, cx)
+                                        })
+                                    },
+                                )),
                             )
                             .when(session.can_steer(&queued.prompt), |this| {
                                 this.child(
@@ -344,11 +352,13 @@ impl ChatView {
                                         t!("Steer"),
                                         t!("Send into the running turn without stopping it"),
                                     )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.session.update(cx, |session, cx| {
-                                            session.steer_queued(id, cx)
-                                        })
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.session.update(cx, |session, cx| {
+                                                session.steer_queued(id, cx)
+                                            })
+                                        },
+                                    )),
                                 )
                             }),
                     )
@@ -408,12 +418,7 @@ impl ChatView {
 }
 
 fn drag_handle(color: Hsla) -> impl IntoElement {
-    let dot = move || {
-        div()
-            .size(px(DRAG_DOT_SIZE))
-            .rounded_full()
-            .bg(color)
-    };
+    let dot = move || div().size(px(DRAG_DOT_SIZE)).rounded_full().bg(color);
     v_flex()
         .gap(px(DRAG_DOT_ROW_PITCH - DRAG_DOT_SIZE))
         .children((0..3).map(move |_| {
@@ -513,7 +518,9 @@ mod tests {
         assert_eq!(composer_text(&view, cx), "my draft");
 
         start_edit(cx);
-        session.read_with(cx, |session, _| assert_eq!(session.editing_queued(), Some(id)));
+        session.read_with(cx, |session, _| {
+            assert_eq!(session.editing_queued(), Some(id))
+        });
         drop(view);
         cx.update(|_, _| {});
         cx.run_until_parked();

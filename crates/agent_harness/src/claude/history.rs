@@ -485,9 +485,7 @@ fn same_prompt(recorded: &str, typed: &str) -> bool {
     if recorded == typed {
         return true;
     }
-    let recorded = recorded
-        .strip_prefix(ULTRATHINK_PREFIX)
-        .unwrap_or(recorded);
+    let recorded = recorded.strip_prefix(ULTRATHINK_PREFIX).unwrap_or(recorded);
     let recorded = recorded
         .rsplit_once(SKILLS_NOTE)
         .map_or(recorded, |(prompt, _)| prompt);
@@ -507,9 +505,10 @@ pub(crate) fn fork_point(config_dir: &Path, session_id: &str, prompts: &[String]
         .take(prompts.len())
         .collect();
     let matches = recorded.len() == prompts.len()
-        && recorded.iter().zip(prompts).all(|(record, typed)| {
-            same_prompt(&user_text(record).unwrap_or_default(), typed)
-        });
+        && recorded
+            .iter()
+            .zip(prompts)
+            .all(|(record, typed)| same_prompt(&user_text(record).unwrap_or_default(), typed));
     match recorded.last() {
         Some(target) if matches => point_before(&conversation_by_id(&records), target),
         _ => ResumePoint::NotFound,

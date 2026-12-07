@@ -23,15 +23,14 @@ pub enum HarnessError {
 
 fn missing_agent_message(agent: HarnessId) -> i18n::SharedString {
     match agent {
-        HarnessId::ClaudeCode => i18n::t!(
-            "Claude Code isn't installed. Install it, or use OpenCode to connect your own API or a local model."
-        ),
-        HarnessId::Codex => i18n::t!(
-            "Codex isn't installed. Install it, or use OpenCode to connect your own API or a local model."
-        ),
+        HarnessId::ClaudeCode => i18n::t!("Claude Code isn't installed. Install it and try again."),
+        HarnessId::Codex => i18n::t!("Codex isn't installed. Install it and try again."),
         HarnessId::Opencode => i18n::t!("OpenCode isn't installed. Install it and try again."),
         HarnessId::Antigravity => {
             i18n::t!("Antigravity isn't installed. Install the Antigravity CLI and try again.")
+        }
+        HarnessId::MinimaxCode => {
+            i18n::t!("MiniMax Code isn't installed. Install MiniMax Code and try again.")
         }
     }
 }
@@ -191,7 +190,6 @@ pub trait Harness: Send + Sync {
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError>;
 }
 
-pub mod accounts;
 pub mod acp;
 pub mod antigravity;
 mod catalog;
@@ -201,6 +199,7 @@ pub mod claude;
 pub mod codex;
 pub(crate) mod executable;
 pub(crate) mod jsonrpc;
+pub mod minimax;
 mod model_context;
 pub mod opencode;
 pub mod process;
