@@ -795,3 +795,33 @@ async fn live_minimax_code_lists_models_and_answers() {
         assert!(texts(&events).to_lowercase().contains("pong"), "{events:?}");
     }
 }
+
+#[tokio::test]
+#[ignore = "spawns the real MiniMax Code CLI; needs install + sign-in + network"]
+async fn live_minimax_code_ask_user_reaches_the_chat_and_gets_the_answer() {
+    let harness = AcpHarness::new(&agent_harness::minimax::MINIMAX_CODE);
+    let mut req = request(
+        "Call the ask_user tool now, waiting for the answer (async false), with one single-choice \
+         question \"Pick a fruit\" whose options are Apple and Banana. Then reply with only the \
+         fruit I picked.",
+    );
+    req.permission = PermissionMode::FullAccess;
+    let (controls, _steer, _token) = controls("Banana");
+    let mut stream = harness.run(req, controls).await.expect("run starts");
+    let events = tokio::time::timeout(Duration::from_secs(180), async {
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            let event = event.expect("stream event");
+            let done = matches!(event, AgentEvent::Done { .. });
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+        events
+    })
+    .await
+    .expect("live turn finished in time");
+    assert_eq!(done(&events).0, DoneStatus::Completed, "{events:?}");
+    assert!(texts(&events).contains("Banana"), "{events:?}");
+}

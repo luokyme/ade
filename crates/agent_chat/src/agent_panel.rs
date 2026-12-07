@@ -53,6 +53,8 @@ const LIST_FADE_BAND: f32 = 24.0;
 const OLDER_DIVIDER_MARGIN: f32 = 4.0;
 const OLDER_THAN_SECONDS: i64 = 24 * 60 * 60;
 const CLAUDE_BRAND: u32 = 0xD97757;
+/// The middle of MiniMax's logo gradient (#E21680 to #FF633A); icons are drawn in one color.
+const MINIMAX_BRAND: u32 = 0xF03C5D;
 const SPINNER_PERIOD: Duration = Duration::from_millis(750);
 const SPINNER_DIM: f32 = 0.1;
 const SPINNER_CELL: f32 = 2.0;
@@ -591,6 +593,9 @@ impl AgentPanel {
                 },
                 t!("New {agent} chat", agent = kind.label()),
             )
+            .when(!only_one, |button| {
+                button.tint(agent_tint(kind).unwrap_or(cx.theme().colors().text))
+            })
             .on_click(move |_, window, cx| {
                 workspace
                     .update(cx, |workspace, cx| new_chat(workspace, kind, window, cx))
@@ -1660,10 +1665,9 @@ pub(crate) fn agent_logo(kind: AgentKind) -> IconName {
 pub(crate) fn agent_tint(kind: AgentKind) -> Option<Hsla> {
     match kind {
         AgentKind::Claude => Some(rgb(CLAUDE_BRAND).into()),
-        AgentKind::Codex
-        | AgentKind::Opencode
-        | AgentKind::Antigravity
-        | AgentKind::MinimaxCode => None,
+        AgentKind::MinimaxCode => Some(rgb(MINIMAX_BRAND).into()),
+        // OpenAI's mark is black or white, so Codex follows the theme's text color.
+        AgentKind::Codex | AgentKind::Opencode | AgentKind::Antigravity => None,
     }
 }
 
@@ -1978,6 +1982,7 @@ pub(crate) struct HeaderButton {
     id: ElementId,
     icon: IconName,
     tooltip: SharedString,
+    tint: Option<Hsla>,
     open: bool,
     on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
 }
@@ -1992,9 +1997,15 @@ impl HeaderButton {
             id: id.into(),
             icon,
             tooltip: tooltip.into(),
+            tint: None,
             open: false,
             on_click: None,
         }
+    }
+
+    pub(crate) fn tint(mut self, color: Hsla) -> Self {
+        self.tint = Some(color);
+        self
     }
 }
 
@@ -2035,7 +2046,11 @@ impl RenderOnce for HeaderButton {
             .when_some(self.on_click, |this, on_click| {
                 this.on_click(move |event, window, cx| on_click(event, window, cx))
             })
-            .child(glyph(self.icon, 16., colors.text_muted.opacity(0.8)))
+            .child(glyph(
+                self.icon,
+                16.,
+                self.tint.unwrap_or(colors.text_muted.opacity(0.8)),
+            ))
     }
 }
 

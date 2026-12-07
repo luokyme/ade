@@ -18,3 +18,12 @@
 - 理由：用户要求新增 MiniMax Code；它自带 ACP 服务，可复用 Antigravity 使用的通用 ACP harness。
 - 依据：用户 2026-12-07 要求“新增 minimax code”。
 - 关联：`crates/agent_harness/src/minimax.rs`、`crates/agent_harness/src/acp.rs`、`assets/settings/default.json`、AGENTS-001。
+
+### AGENTS-003 智能体图标使用原厂配色
+
+- 状态：有效
+- 决策：对话界面里的智能体图标（面板标题栏和对话面板的新建按钮、空状态、对话列表、模型选择器、输入框）按各家原厂配色着色：Claude Code 为 `#D97757`，MiniMax Code 用官方标志形状，取其渐变（`#E21680` 到 `#FF633A`）的中间色 `#F03C5D`；原厂标志本身为黑白的（Codex 的 OpenAI 标志）跟随主题文字色。不统一画成灰色或黑白。
+- 理由：用户要求新建图标使用原厂配色；图标按单色蒙版绘制，无法显示渐变，故取渐变中间色。
+- 否决：所有新建图标统一为灰色或黑白。
+- 依据：用户 2026-12-07 要求“把 harness 的新建图标，改成原厂配色，而不是统一黑白”。
+- 关联：`crates/agent_chat/src/agent_panel.rs`（`agent_tint`、`HeaderButton::tint`）、`assets/icons/agent_minimax.svg`。

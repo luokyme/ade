@@ -257,6 +257,8 @@ fn initialize_params() -> Value {
         "clientCapabilities": {
             "fs": { "readTextFile": false, "writeTextFile": false },
             "terminal": false,
+            // Without it MiniMax Code drops most of its `ask_user` questions unasked.
+            "elicitation": { "form": {} },
         },
         "clientInfo": {
             "name": "ade",
@@ -1175,6 +1177,8 @@ async fn run_session(session: Session) {
                             &request_input,
                             &unanswered,
                         );
+                    } else if method == "elicitation/create" {
+                        answer_elicitation(&client, id, &params, &request_input, &unanswered);
                     } else {
                         tracing::debug!(target: "agent_harness::acp", agent = agent.name, "unhandled server request: {method}");
                         client.respond_error(&id, -32601, &format!("unsupported method: {method}"));
@@ -1488,6 +1492,254 @@ fn answer_permission(
     });
 }
 
+/// One question of a form elicitation, as the property of `requestedSchema` it answers.
+struct FormField {
+    key: String,
+    kind: FieldKind,
+    /// Option titles and the values the agent expects back for them.
+    choices: Vec<(String, Value)>,
+    /// A sibling text property that takes a typed answer instead of an option.
+    other_key: Option<String>,
+    question: UserInputQuestion,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldKind {
+    Single,
+    Multiple,
+    Text,
+    Number,
+}
+
+fn schema_choices(schema: &Value) -> Vec<(String, Value)> {
+    let titled = |entries: &Value| -> Vec<(String, Value)> {
+        entries
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let value = entry.get("const")?.clone();
+                let title = entry
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| value.as_str().map(str::to_owned))?;
+                Some((title, value))
+            })
+            .collect()
+    };
+    if let Some(entries) = schema.get("oneOf").or_else(|| schema.get("anyOf")) {
+        return titled(entries);
+    }
+    let names = schema.get("enumNames").and_then(Value::as_array);
+    schema
+        .get("enum")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, value)| {
+            let title = names
+                .and_then(|names| names.get(index))
+                .and_then(Value::as_str)
+                .or_else(|| value.as_str())?;
+            Some((title.to_owned(), value.clone()))
+        })
+        .collect()
+}
+
+/// Reads a form elicitation as questions. A text property named `<key>__other` next to a
+/// property with options is that question's typed answer, not a question of its own.
+fn form_fields(params: &Value) -> Vec<FormField> {
+    let Some(properties) = params
+        .pointer("/requestedSchema/properties")
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let has_options = |key: &str| {
+        properties.get(key).is_some_and(|schema| {
+            !schema_choices(schema).is_empty()
+                || !schema
+                    .get("items")
+                    .map(schema_choices)
+                    .unwrap_or_default()
+                    .is_empty()
+        })
+    };
+    let other_of = |key: &str| -> Option<String> {
+        let (owner, rest) = key.rsplit_once("__other")?;
+        (rest.chars().all(|character| character == '_') && has_options(owner))
+            .then(|| owner.to_owned())
+    };
+    let header = crate::claude::QUESTION_HEADER.to_owned();
+    properties
+        .iter()
+        .filter(|(key, _)| other_of(key).is_none())
+        .filter_map(|(key, schema)| {
+            let schema_type = schema
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("string");
+            let (kind, choices) = match schema_type {
+                "array" => (
+                    FieldKind::Multiple,
+                    schema.get("items").map(schema_choices).unwrap_or_default(),
+                ),
+                "boolean" => (
+                    FieldKind::Single,
+                    vec![
+                        (t!("Yes").to_string(), Value::Bool(true)),
+                        (t!("No").to_string(), Value::Bool(false)),
+                    ],
+                ),
+                "number" | "integer" => (FieldKind::Number, Vec::new()),
+                _ => {
+                    let choices = schema_choices(schema);
+                    let kind = if choices.is_empty() {
+                        FieldKind::Text
+                    } else {
+                        FieldKind::Single
+                    };
+                    (kind, choices)
+                }
+            };
+            if kind == FieldKind::Multiple && choices.is_empty() {
+                return None;
+            }
+            let other_key = properties
+                .keys()
+                .find(|other| other_of(other).as_deref() == Some(key.as_str()))
+                .cloned();
+            let title = schema
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|title| !title.trim().is_empty())
+                .or_else(|| params.get("message").and_then(Value::as_str))
+                .unwrap_or(key);
+            let question = match schema
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|description| !description.trim().is_empty())
+            {
+                Some(description) => format!("{title}\n\n{description}"),
+                None => title.to_owned(),
+            };
+            Some(FormField {
+                question: UserInputQuestion {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    header: header.clone(),
+                    question,
+                    options: choices.iter().map(|(title, _)| title.clone()).collect(),
+                    multi_select: kind == FieldKind::Multiple,
+                    prefill: None,
+                    multiline: kind == FieldKind::Text,
+                    accepts_typed_answer: choices.is_empty() || other_key.is_some(),
+                },
+                key: key.clone(),
+                kind,
+                choices,
+                other_key,
+            })
+        })
+        .collect()
+}
+
+/// The form's `content`: picked options as their values, anything typed as text.
+fn form_content(
+    fields: &[FormField],
+    answers: &[UserInputAnswer],
+) -> serde_json::Map<String, Value> {
+    let mut content = serde_json::Map::new();
+    for field in fields {
+        let labels: Vec<&str> = answers
+            .iter()
+            .filter(|answer| answer.question_id == field.question.id)
+            .flat_map(|answer| &answer.labels)
+            .map(|label| label.trim())
+            .filter(|label| !label.is_empty())
+            .collect();
+        let mut picked = Vec::new();
+        let mut typed = Vec::new();
+        for label in labels {
+            match field.choices.iter().find(|(title, _)| title == label) {
+                Some((_, value)) => picked.push(value.clone()),
+                None => typed.push(label),
+            }
+        }
+        let typed = (!typed.is_empty()).then(|| typed.join("\n"));
+        match field.kind {
+            FieldKind::Multiple if !picked.is_empty() => {
+                content.insert(field.key.clone(), Value::Array(picked));
+            }
+            FieldKind::Single => {
+                if let Some(value) = picked.into_iter().next() {
+                    content.insert(field.key.clone(), value);
+                }
+            }
+            FieldKind::Number => {
+                if let Some(number) = typed
+                    .as_deref()
+                    .and_then(|text| text.parse::<f64>().ok())
+                    .and_then(serde_json::Number::from_f64)
+                {
+                    content.insert(field.key.clone(), Value::Number(number));
+                }
+                continue;
+            }
+            FieldKind::Multiple | FieldKind::Text => {}
+        }
+        if let Some(text) = typed {
+            let key = match (&field.other_key, field.kind) {
+                (Some(other), _) => other.clone(),
+                (None, FieldKind::Text) => field.key.clone(),
+                (None, _) => continue,
+            };
+            content.insert(key, Value::String(text));
+        }
+    }
+    content
+}
+
+/// Asked whatever the permission mode: these are the agent's questions, not tool approvals.
+fn answer_elicitation(
+    client: &RpcClient,
+    id: Value,
+    params: &Value,
+    request_input: &Arc<RequestInputFn>,
+    unanswered: &CancellationToken,
+) {
+    let cancel = || json!({ "action": "cancel" });
+    if params.get("mode").and_then(Value::as_str).unwrap_or("form") != "form" {
+        client.respond(&id, json!({ "action": "decline" }));
+        return;
+    }
+    let fields = form_fields(params);
+    if fields.is_empty() {
+        client.respond(&id, json!({ "action": "accept", "content": {} }));
+        return;
+    }
+    let client = client.clone();
+    let request_input = Arc::clone(request_input);
+    let unanswered = unanswered.clone();
+    tokio::spawn(async move {
+        let questions = fields.iter().map(|field| field.question.clone()).collect();
+        let answers = tokio::select! {
+            answers = (request_input)(questions) => answers.unwrap_or_default(),
+            _ = unanswered.cancelled() => {
+                client.respond(&id, cancel());
+                return;
+            }
+        };
+        let content = form_content(&fields, &answers);
+        if content.is_empty() {
+            client.respond(&id, cancel());
+        } else {
+            client.respond(&id, json!({ "action": "accept", "content": content }));
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1578,6 +1830,58 @@ mod tests {
                 json!({ "sessionId": "s", "configId": "level", "value": "low" })
             ))
         );
+    }
+
+    #[test]
+    fn form_elicitations_become_questions_and_answers_map_back_to_values() {
+        let params = json!({
+            "mode": "form",
+            "sessionId": "s",
+            "message": "MiniMax Code needs your input",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "color": {
+                        "type": "string", "title": "Which color?",
+                        "oneOf": [{ "const": "r", "title": "Red" }, { "const": "b", "title": "Blue" }],
+                    },
+                    "color__other": { "type": "string", "title": "Which color? — Other" },
+                    "sizes": {
+                        "type": "array", "title": "Which sizes?",
+                        "items": { "anyOf": [{ "const": "s", "title": "Small" }, { "const": "l", "title": "Large" }] },
+                    },
+                    "note": { "type": "string", "title": "Anything else?", "description": "Optional" },
+                },
+                "required": ["sizes"],
+            },
+        });
+        let fields = form_fields(&params);
+        let questions: Vec<_> = fields.iter().map(|field| &field.question).collect();
+        assert_eq!(questions.len(), 3);
+        assert_eq!(questions[0].options, ["Red", "Blue"]);
+        assert!(questions[0].accepts_typed_answer && !questions[0].multi_select);
+        assert!(questions[1].multi_select && !questions[1].accepts_typed_answer);
+        assert_eq!(questions[2].question, "Anything else?\n\nOptional");
+        assert!(questions[2].accepts_typed_answer && questions[2].options.is_empty());
+
+        let answer = |index: usize, labels: &[&str]| UserInputAnswer {
+            question_id: questions[index].id.clone(),
+            labels: labels.iter().map(|label| (*label).to_owned()).collect(),
+        };
+        let content = form_content(
+            &fields,
+            &[
+                answer(0, &["Blue"]),
+                answer(1, &["Small", "Large"]),
+                answer(2, &["soon"]),
+            ],
+        );
+        assert_eq!(
+            Value::Object(content),
+            json!({ "color": "b", "sizes": ["s", "l"], "note": "soon" })
+        );
+        let typed = form_content(&fields, &[answer(0, &["Green"])]);
+        assert_eq!(Value::Object(typed), json!({ "color__other": "Green" }));
     }
 
     #[test]

@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
-    AgentKind,
-    chat_style::{composer_surface, icon, icon_size_px, tracked_upper, working_animation},
+    chat_style::{composer_surface, icon, tracked_upper, working_animation},
     model_picker::{apply_model_slot, current_model_slot, model_slot_target},
     session::{AgentUpdateStatus, ModelSlot},
 };
@@ -13,9 +12,7 @@ const TEXTAREA_MAX: f32 = 260.;
 const ACTIONS_ROW_HEIGHT: f32 = 42.;
 const ACTION_BUTTON_SIZE: f32 = 28.;
 const ACTION_PRIMARY_GAP: f32 = 8.;
-const MODEL_CHIP_PADDING: f32 = 6.;
 const ACTION_INSET: f32 = 12.;
-const MODEL_CHIP_MAX_FRACTION: f32 = 0.45;
 const MODEL_SLOT_HEIGHT: f32 = 28.;
 const MODEL_SLOT_LABEL_MAX: f32 = 120.;
 const MODEL_SLOT_GAP: f32 = 4.;
@@ -34,6 +31,29 @@ const SECONDARY_MODIFIER: &str = if cfg!(target_os = "macos") {
     "Ctrl"
 };
 
+#[derive(Clone)]
+pub(super) struct DraggedModelSlot {
+    index: usize,
+    label: SharedString,
+}
+
+impl Render for DraggedModelSlot {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .h(px(MODEL_SLOT_HEIGHT))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .rounded_full()
+            .border_1()
+            .border_color(cx.theme().colors().border)
+            .bg(cx.theme().colors().elevated_surface_background)
+            .shadow_lg()
+            .text_size(ui(12.))
+            .child(self.label.clone())
+    }
+}
+
 pub(super) fn tray_surface(cx: &App) -> gpui::Div {
     div()
         .rounded_t(px(TRAY_RADIUS))
@@ -49,164 +69,105 @@ pub(super) fn tray_surface(cx: &App) -> gpui::Div {
 }
 
 impl ChatView {
-    pub(super) fn render_model_chip(
-        &self,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let session = self.session.read(cx);
-        let kind = session.kind();
-        let settings = session.settings();
-        let selection = Selection::resolve(self.store.read(cx).models(kind), settings);
-        let model_label = selection.model_label(settings, kind);
-        let effort = selection.reasoning.map(view::reasoning_label);
-        let fast = selection.fast_on();
-        let colors = cx.theme().colors();
-        let brand = match kind {
-            AgentKind::Codex
-            | AgentKind::Opencode
-            | AgentKind::Antigravity
-            | AgentKind::MinimaxCode => agent_icon(kind).color(Color::Muted),
-            AgentKind::Claude => agent_icon(kind),
-        }
-        .size(icon_size_px(16., window));
-        let session = self.session.clone();
-        let store = self.store.clone();
-        PopoverMenu::new(SharedString::from(format!(
-            "agent-model-picker-{}",
-            cx.entity_id()
-        )))
-        .trigger(
-            Chip::new(
-                "agent-model-chip",
-                16.,
-                h_flex()
-                    .h(px(32.))
-                    .max_w(px(248.))
-                    .min_w_0()
-                    .px(px(MODEL_CHIP_PADDING))
-                    .gap(px(6.))
-                    .text_size(ui(12.))
-                    .font_weight(FontWeight::NORMAL)
-                    .child(brand)
-                    .child(div().min_w_0().truncate().child(model_label))
-                    .when_some(effort, |this, effort| {
-                        this.child(
-                            div()
-                                .map(|mut suffix| {
-                                    suffix.style().flex_shrink = Some(1000.);
-                                    suffix
-                                })
-                                .min_w_0()
-                                .truncate()
-                                .text_color(colors.text_muted.opacity(0.7))
-                                .child(effort),
-                        )
-                    })
-                    .when(fast, |this| {
-                        this.child(icon(IconName::AgentFastFilled, px(13.), accent(cx)))
-                    })
-                    .child(icon(IconName::AgentArrowDown, px(12.), colors.text_muted)),
-            )
-            .shrinkable()
-            .text_colors(colors.text.opacity(0.9), colors.text),
-        )
-        .menu(move |window, cx| {
-            let session = session.clone();
-            let store = store.clone();
-            Some(cx.new(|cx| ModelPicker::new(session, store, window, cx)))
-        })
-        .with_handle(self.model_picker.clone())
-        .anchor(Anchor::BottomRight)
-        .attach(Anchor::TopRight)
-        .offset(point(px(0.), px(-6.)))
-    }
-
     fn render_model_slots(&self, cx: &Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
         let store = self.store.read(cx);
         let kind = session.kind();
         let current = current_model_slot(session, store);
-        let slots: Vec<ModelSlot> = store
+        let saved: Vec<(usize, ModelSlot)> = store
             .list_prefs()
             .model_slots
             .iter()
-            .filter(|slot| slot.agent == kind)
-            .cloned()
+            .enumerate()
+            .filter(|(_, slot)| slot.agent == kind)
+            .map(|(index, slot)| (index, slot.clone()))
             .collect();
-        let unsaved = current
-            .clone()
-            .filter(|current| !slots.contains(current));
+        let holds_current = |index: &usize| {
+            saved
+                .iter()
+                .any(|(saved_index, slot)| saved_index == index && Some(slot) == current.as_ref())
+        };
+        let active_index = self.selected_model_slot.filter(holds_current).or_else(|| {
+            saved
+                .iter()
+                .find(|(_, slot)| Some(slot) == current.as_ref())
+                .map(|(index, _)| *index)
+        });
+        let mut capsules: Vec<AnyElement> = saved
+            .into_iter()
+            .map(|(index, slot)| {
+                let is_active = active_index == Some(index);
+                self.render_model_slot(Some(index), Some(slot), is_active, cx)
+            })
+            .collect();
+        // Whatever the chat runs on must stay visible, even when no saved slot holds it.
+        if active_index.is_none() {
+            capsules.push(self.render_model_slot(None, current.clone(), true, cx));
+        }
         h_flex()
             .min_w_0()
             .overflow_hidden()
             .gap(px(MODEL_SLOT_GAP))
-            .children(
-                slots
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, slot)| self.render_model_slot(index, slot, current.clone(), cx)),
-            )
-            .children(unsaved.map(|current| self.render_add_model_slot(current, cx)))
+            .children(capsules)
+            .children(current.map(|current| self.render_add_model_slot(current, cx)))
             .into_any_element()
     }
 
     fn render_model_slot(
         &self,
-        index: usize,
-        slot: ModelSlot,
-        current: Option<ModelSlot>,
+        saved_index: Option<usize>,
+        slot: Option<ModelSlot>,
+        is_active: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let colors = cx.theme().colors();
-        let target = model_slot_target(&slot, self.session.read(cx), self.store.read(cx));
-        let available = target.is_some();
-        let is_active = current.as_ref() == Some(&slot);
-        let label: SharedString = target
-            .map(|model| model.label.into())
-            .unwrap_or_else(|| slot.model.clone().into());
-        let effort = slot.reasoning.map(view::reasoning_label);
+        let session = self.session.read(cx);
+        let target = slot
+            .as_ref()
+            .and_then(|slot| model_slot_target(slot, session, self.store.read(cx)));
+        let available = slot.is_none() || target.is_some();
+        let label: SharedString = match (&target, &slot) {
+            (Some(model), _) => model.label.clone().into(),
+            (None, Some(slot)) => slot.model.clone().into(),
+            (None, None) => session.kind().label().into(),
+        };
+        let effort = slot
+            .as_ref()
+            .and_then(|slot| slot.reasoning)
+            .map(view::reasoning_label);
+        let fast = slot.as_ref().is_some_and(|slot| slot.fast);
         let title: SharedString = match &effort {
             Some(effort) => format!("{label} · {effort}").into(),
             None => label.clone(),
         };
-        let meta = if available {
-            t!("Right-click to replace or remove")
+        let meta = if !available {
+            Some(t!("This model is no longer available"))
+        } else if saved_index.is_some() {
+            Some(t!("Drag to reorder, right-click to remove"))
         } else {
-            t!("This model is no longer available")
+            None
         };
-        let hover = ink(0.10, cx);
-        let button = h_flex()
-            .id(("agent-model-slot", index))
-            .flex_shrink_0()
+        let element_index = saved_index.map_or(usize::MAX, |index| index);
+        let content = h_flex()
             .h(px(MODEL_SLOT_HEIGHT))
-            .px(px(8.))
+            .px(px(10.))
             .gap(px(4.))
             .rounded_full()
             .text_size(ui(12.))
             .font_weight(FontWeight::NORMAL)
             .map(|this| {
                 if is_active {
-                    this.bg(hover).text_color(colors.text)
+                    this.bg(ink(0.08, cx)).text_color(colors.text)
                 } else {
                     this.text_color(colors.text_muted)
                 }
             })
             .when(!available, |this| this.opacity(0.45))
-            .when(available, |this| {
-                let session = self.session.clone();
-                let store = self.store.clone();
-                let slot = slot.clone();
-                this.cursor_pointer()
-                    .hover(move |style| style.bg(hover).text_color(colors.text))
-                    .on_click(move |_, _, cx| apply_model_slot(&slot, &session, &store, cx))
-            })
-            .tooltip(move |_, cx| Tooltip::with_meta(title.clone(), None, meta.clone(), cx))
             .child(
                 div()
                     .max_w(px(MODEL_SLOT_LABEL_MAX))
                     .truncate()
-                    .child(label),
+                    .child(label.clone()),
             )
             .when_some(effort, |this, effort| {
                 this.child(
@@ -216,42 +177,96 @@ impl ChatView {
                         .child(effort),
                 )
             })
-            .when(slot.fast, |this| {
+            .when(fast, |this| {
                 this.child(icon(IconName::AgentFastFilled, px(12.), accent(cx)))
             });
+        let chip = Chip::new(
+            ("agent-model-slot", element_index),
+            MODEL_SLOT_HEIGHT / 2.,
+            content,
+        )
+        .hover_background(ink(0.10, cx));
+        // Only the selected capsule opens the picker; a click elsewhere just switches to it.
+        let trigger = match (is_active, saved_index.zip(slot.clone())) {
+            (false, Some((index, slot))) => chip
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_model_slot = Some(index);
+                    apply_model_slot(&slot, &this.session, &this.store, cx);
+                    cx.notify();
+                }))
+                .into_any_element(),
+            _ => {
+                let session = self.session.clone();
+                let store = self.store.clone();
+                PopoverMenu::new(SharedString::from(format!(
+                    "agent-model-picker-{}-{element_index}",
+                    cx.entity_id()
+                )))
+                .trigger(chip)
+                .menu(move |window, cx| {
+                    let session = session.clone();
+                    let store = store.clone();
+                    Some(cx.new(|cx| ModelPicker::new(session, store, saved_index, window, cx)))
+                })
+                .with_handle(self.model_picker.clone())
+                .anchor(Anchor::BottomLeft)
+                .attach(Anchor::TopLeft)
+                .offset(point(px(0.), px(-6.)))
+                .into_any_element()
+            }
+        };
+        let capsule = div()
+            .id(("agent-model-slot-capsule", element_index))
+            .flex_none()
+            .rounded_full()
+            .tooltip(move |_, cx| match &meta {
+                Some(meta) => Tooltip::with_meta(title.clone(), None, meta.clone(), cx),
+                None => Tooltip::simple(title.clone(), cx),
+            })
+            .child(trigger);
+        let Some(index) = saved_index else {
+            return capsule.into_any_element();
+        };
+        let drop_highlight = ink(0.10, cx);
+        let capsule = capsule
+            .on_drag(DraggedModelSlot { index, label }, |dragged, _, _, cx| {
+                cx.new(|_| dragged.clone())
+            })
+            .drag_over::<DraggedModelSlot>(move |style, _, _, _| style.bg(drop_highlight))
+            .on_drop(cx.listener(move |this, dragged: &DraggedModelSlot, _, cx| {
+                let from = dragged.index;
+                if this.selected_model_slot == Some(from) {
+                    this.selected_model_slot = Some(index);
+                }
+                this.store.update(cx, |store, cx| {
+                    store.update_list_prefs(
+                        |prefs| {
+                            if from != index && from < prefs.model_slots.len() {
+                                let moved = prefs.model_slots.remove(from);
+                                let to = index.min(prefs.model_slots.len());
+                                prefs.model_slots.insert(to, moved);
+                            }
+                        },
+                        cx,
+                    )
+                })
+            }));
         let store = self.store.clone();
         right_click_menu(("agent-model-slot-menu", index))
-            .trigger(move |_, _, _| button)
+            .trigger(move |_, _, _| capsule)
             .menu(move |window, cx| {
                 let store = store.clone();
                 let slot = slot.clone();
-                let replacement = current.clone().filter(|current| *current != slot);
                 ContextMenu::build(window, cx, move |menu, _, _| {
-                    menu.when_some(replacement, |menu, replacement| {
-                        let store = store.clone();
-                        let slot = slot.clone();
-                        menu.entry(t!("Replace with current model"), None, move |_, cx| {
-                            let slot = slot.clone();
-                            let replacement = replacement.clone();
-                            store.update(cx, |store, cx| {
-                                store.update_list_prefs(
-                                    |prefs| {
-                                        if let Some(saved) =
-                                            prefs.model_slots.iter_mut().find(|saved| **saved == slot)
-                                        {
-                                            *saved = replacement;
-                                        }
-                                    },
-                                    cx,
-                                )
-                            })
-                        })
-                    })
-                    .entry(t!("Remove quick slot"), None, move |_, cx| {
+                    menu.entry(t!("Remove quick slot"), None, move |_, cx| {
                         let slot = slot.clone();
                         store.update(cx, |store, cx| {
                             store.update_list_prefs(
-                                |prefs| prefs.model_slots.retain(|saved| *saved != slot),
+                                |prefs| {
+                                    if prefs.model_slots.get(index) == slot.as_ref() {
+                                        prefs.model_slots.remove(index);
+                                    }
+                                },
                                 cx,
                             )
                         })
@@ -275,19 +290,16 @@ impl ChatView {
             .rounded_full()
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
-            .tooltip(Tooltip::text(t!("Save current model as a quick slot")))
-            .child(icon(IconName::Plus, px(14.), cx.theme().colors().text_muted))
+            .tooltip(Tooltip::text(t!("Add a model slot")))
+            .child(icon(
+                IconName::Plus,
+                px(14.),
+                cx.theme().colors().text_muted,
+            ))
             .on_click(move |_, _, cx| {
                 let current = current.clone();
                 store.update(cx, |store, cx| {
-                    store.update_list_prefs(
-                        |prefs| {
-                            if !prefs.model_slots.contains(&current) {
-                                prefs.model_slots.push(current);
-                            }
-                        },
-                        cx,
-                    )
+                    store.update_list_prefs(|prefs| prefs.model_slots.push(current), cx)
                 })
             })
             .into_any_element()
@@ -417,12 +429,6 @@ impl ChatView {
             .is_some()
             .then(|| self.render_voice_track(cx))
             .flatten();
-        let model_picker = voice_track.is_none().then(|| {
-            div()
-                .min_w_0()
-                .max_w(gpui::relative(MODEL_CHIP_MAX_FRACTION))
-                .child(self.render_model_chip(window, cx))
-        });
         let model_slots = voice_track.is_none().then(|| self.render_model_slots(cx));
         let trailing = h_flex()
             .min_w_0()
@@ -474,7 +480,6 @@ impl ChatView {
                             .min_w_0()
                             .gap(px(ACTION_PRIMARY_GAP))
                             .child(self.render_attach_button(dictating, cx))
-                            .children(model_picker)
                             .children(model_slots),
                     )
                     .child(trailing),

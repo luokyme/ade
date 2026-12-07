@@ -23,7 +23,7 @@ use crate::{
         Chip, accent, flavour_seed, flavour_word, format_elapsed, gradient_spinner, hairline, ink,
         mix, page, text_faint, ui, wash, working_animation,
     },
-    model_picker::{ModelPicker, Selection, agent_icon},
+    model_picker::{ModelPicker, agent_icon},
     session::{
         AgentSession, AgentStore, ChatReference, Entry, PendingQuestion, Prompt, ToolEntry,
         ToolStatus,
@@ -228,6 +228,8 @@ pub struct ChatView {
     dismissed_command: Option<CommandToken>,
     command_scroll: ScrollHandle,
     model_picker: PopoverMenuHandle<ModelPicker>,
+    /// The last capsule clicked, so a copy of the selected capsule can itself be selected.
+    selected_model_slot: Option<usize>,
     copied: Option<SharedString>,
     revealed_turn: Option<usize>,
     flavour_seed: u64,
@@ -424,6 +426,7 @@ impl ChatView {
             dismissed_command: None,
             command_scroll: ScrollHandle::new(),
             model_picker: PopoverMenuHandle::default(),
+            selected_model_slot: None,
             copied: None,
             revealed_turn: None,
             flavour_seed: flavour,

@@ -6,7 +6,7 @@ use gpui::{
 use i18n::{n, t};
 use std::time::Duration;
 use theme::ActiveTheme as _;
-use ui::{Clickable, IconName, IconSize, Toggleable, Tooltip, prelude::*};
+use ui::{Clickable, IconName, Toggleable, Tooltip, prelude::*};
 
 const WORKING_ANIMATION_FPS: f32 = 12.;
 
@@ -92,10 +92,6 @@ pub(crate) fn icon(name: IconName, size: Pixels, color: Hsla) -> gpui::Svg {
         .text_color(color)
 }
 
-pub(crate) fn icon_size_px(pixels: f32, window: &Window) -> IconSize {
-    IconSize::Custom(rems(pixels / f32::from(window.rem_size())))
-}
-
 /// Opaque so the trays tucked behind the composer stay hidden.
 pub(crate) fn composer_surface(cx: &App) -> Hsla {
     let input = cx.theme().colors().element_background;
@@ -138,7 +134,6 @@ pub(crate) struct Chip {
     child: AnyElement,
     radius: f32,
     selected: bool,
-    shrinkable: bool,
     hover_background: Option<Hsla>,
     text_colors: Option<(Hsla, Hsla)>,
     tooltip: Option<SharedString>,
@@ -152,7 +147,6 @@ impl Chip {
             child: child.into_any_element(),
             radius,
             selected: false,
-            shrinkable: false,
             hover_background: None,
             text_colors: None,
             tooltip: None,
@@ -162,11 +156,6 @@ impl Chip {
 
     pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
         self.tooltip = Some(text.into());
-        self
-    }
-
-    pub fn shrinkable(mut self) -> Self {
-        self.shrinkable = true;
         self
     }
 
@@ -207,13 +196,7 @@ impl RenderOnce for Chip {
         let text_colors = self.text_colors;
         div()
             .id(self.id)
-            .map(|this| {
-                if self.shrinkable {
-                    this.min_w_0()
-                } else {
-                    this.flex_none()
-                }
-            })
+            .flex_none()
             .rounded(px(self.radius))
             .cursor_pointer()
             .when_some(text_colors, |this, (rest, _)| this.text_color(rest))

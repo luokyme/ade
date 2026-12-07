@@ -1,6 +1,7 @@
 use crate::{
     AgentChatSettings, AgentKind,
     agent_chat_settings::AgentChatModelPickerLayout,
+    agent_panel::{agent_logo, agent_tint},
     chat_style::{accent, hairline, ink, mix, popover_card, selected_row, ui},
     session::{AgentSession, AgentStore, ModelSlot, RunSettings},
 };
@@ -11,8 +12,7 @@ use gpui::{
     Div, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render,
     SharedString, Stateful, Styled, Subscription, Svg, TextStyleRefinement, Transformation, Window,
-    canvas, div, hsla, linear_color_stop, linear_gradient, point, px, radians, relative, rgb, size,
-    svg,
+    canvas, div, hsla, linear_color_stop, linear_gradient, point, px, radians, relative, size, svg,
 };
 use i18n::t;
 use settings::Settings as _;
@@ -52,38 +52,13 @@ const FULL_CHROME_HEIGHT: f32 = 41.;
 const FULL_LIST_HEIGHT: f32 = 216.;
 const FULL_TRAY_MAX_HEIGHT: f32 = 236.;
 const SKELETON_WIDTHS: [f32; 4] = [0.42, 0.58, 0.48, 0.66];
-const CLAUDE_BRAND: u32 = 0xD97757;
 const EFFORT_OPTION_IDS: [&str; 3] = ["effort", "reasoning", "reasoning_effort"];
 
 pub(crate) fn agent_icon(kind: AgentKind) -> Icon {
-    match kind {
-        AgentKind::Claude => {
-            Icon::new(IconName::AgentClaude).color(Color::Custom(rgb(CLAUDE_BRAND).into()))
-        }
-        AgentKind::Codex => Icon::new(IconName::AgentCodex),
-        AgentKind::Opencode => Icon::new(IconName::AgentOpencode),
-        AgentKind::Antigravity => Icon::new(IconName::AgentAntigravity),
-        AgentKind::MinimaxCode => Icon::new(IconName::AgentMinimax),
-    }
-}
-
-fn agent_icon_name(kind: AgentKind) -> IconName {
-    match kind {
-        AgentKind::Claude => IconName::AgentClaude,
-        AgentKind::Codex => IconName::AgentCodex,
-        AgentKind::Opencode => IconName::AgentOpencode,
-        AgentKind::Antigravity => IconName::AgentAntigravity,
-        AgentKind::MinimaxCode => IconName::AgentMinimax,
-    }
-}
-
-fn brand_tint(kind: AgentKind) -> Option<Hsla> {
-    match kind {
-        AgentKind::Claude => Some(rgb(CLAUDE_BRAND).into()),
-        AgentKind::Codex
-        | AgentKind::Opencode
-        | AgentKind::Antigravity
-        | AgentKind::MinimaxCode => None,
+    let icon = Icon::new(agent_logo(kind));
+    match agent_tint(kind) {
+        Some(tint) => icon.color(Color::Custom(tint)),
+        None => icon,
     }
 }
 
@@ -96,11 +71,7 @@ fn glyph(name: IconName, size: f32, color: Hsla) -> Svg {
 }
 
 fn brand_glyph(kind: AgentKind, size: f32, untinted: Hsla) -> Svg {
-    glyph(
-        agent_icon_name(kind),
-        size,
-        brand_tint(kind).unwrap_or(untinted),
-    )
+    glyph(agent_logo(kind), size, agent_tint(kind).unwrap_or(untinted))
 }
 
 fn back_glyph(size: f32, color: Hsla) -> Svg {
@@ -500,8 +471,7 @@ pub(crate) fn apply_model_slot(
     session.update(cx, |session, cx| {
         session.update_settings(
             |settings| {
-                settings.reasoning =
-                    view::clamp_reasoning(slot.reasoning, &model.reasoning_levels);
+                settings.reasoning = view::clamp_reasoning(slot.reasoning, &model.reasoning_levels);
                 settings.options =
                     view::offered_options(&model, std::mem::take(&mut settings.options));
                 if let Some((id, choice)) = fast {
@@ -525,6 +495,8 @@ enum Page {
 pub struct ModelPicker {
     session: Entity<AgentSession>,
     store: Entity<AgentStore>,
+    /// The saved quick slot this picker was opened from; edits are written back into it.
+    slot_index: Option<usize>,
     page: Page,
     search: Entity<Editor>,
     focus_handle: FocusHandle,
@@ -537,6 +509,7 @@ impl ModelPicker {
     pub fn new(
         session: Entity<AgentSession>,
         store: Entity<AgentStore>,
+        slot_index: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -561,6 +534,7 @@ impl ModelPicker {
         Self {
             session,
             store,
+            slot_index,
             page: Page::Settings,
             search,
             focus_handle,
@@ -573,6 +547,34 @@ impl ModelPicker {
     fn update_settings(&self, cx: &mut Context<Self>, change: impl FnOnce(&mut RunSettings)) {
         self.session
             .update(cx, |session, cx| session.update_settings(change, cx));
+        let Some(index) = self.slot_index else {
+            return;
+        };
+        let Some(current) = current_model_slot(self.session.read(cx), self.store.read(cx)) else {
+            return;
+        };
+        let slots = &self.store.read(cx).list_prefs().model_slots;
+        let outdated = slots
+            .get(index)
+            .is_some_and(|slot| slot.agent == current.agent && *slot != current);
+        // Landing on another capsule's combination highlights that capsule instead of
+        // turning this one into a duplicate of it.
+        let held_elsewhere = slots
+            .iter()
+            .enumerate()
+            .any(|(other, slot)| other != index && *slot == current);
+        if outdated && !held_elsewhere {
+            self.store.update(cx, |store, cx| {
+                store.update_list_prefs(
+                    |prefs| {
+                        if let Some(slot) = prefs.model_slots.get_mut(index) {
+                            *slot = current;
+                        }
+                    },
+                    cx,
+                )
+            });
+        }
     }
 
     fn pick_model(&mut self, model: Model, window: &mut Window, cx: &mut Context<Self>) {
@@ -1517,7 +1519,7 @@ mod tests {
             store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
         });
         let (picker, cx) = cx.add_window_view(|window, cx| {
-            ModelPicker::new(session.clone(), store.clone(), window, cx)
+            ModelPicker::new(session.clone(), store.clone(), None, window, cx)
         });
         let ladder = [
             ReasoningLevel::Low,
@@ -1559,7 +1561,7 @@ mod tests {
             store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
         });
         let (picker, cx) = cx.add_window_view(|window, cx| {
-            ModelPicker::new(session.clone(), store.clone(), window, cx)
+            ModelPicker::new(session.clone(), store.clone(), None, window, cx)
         });
         crate::session::tests::run_until(cx, |cx| {
             picker.read_with(cx, |picker, _| picker.slider_bounds.get().is_some())
@@ -1586,7 +1588,7 @@ mod tests {
             store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
         });
         let (picker, cx) = cx.add_window_view(|window, cx| {
-            ModelPicker::new(session.clone(), store.clone(), window, cx)
+            ModelPicker::new(session.clone(), store.clone(), None, window, cx)
         });
         picker.update(cx, |picker, cx| {
             picker.pick_permission(PermissionMode::Ask, cx)
@@ -1599,7 +1601,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn model_slots_save_and_restore_model_effort_and_fast_mode(
+    async fn model_slots_restore_their_settings_and_follow_picker_edits(
         cx: &mut gpui::TestAppContext,
     ) {
         cx.update(|cx| {
@@ -1675,10 +1677,10 @@ mod tests {
         assert_eq!(settings.model.as_deref(), Some("plain-model"));
         assert_eq!(settings.reasoning, Some(ReasoningLevel::High));
         assert!(!settings.options.contains_key("fastMode"));
-        assert_eq!(current(cx), Some(plain_slot));
+        assert_eq!(current(cx), Some(plain_slot.clone()));
 
         cx.update(|cx| apply_model_slot(&fast_slot, &session, &store, cx));
-        assert_eq!(current(cx), Some(fast_slot));
+        assert_eq!(current(cx), Some(fast_slot.clone()));
 
         let missing_slot = ModelSlot {
             agent: AgentKind::Claude,
@@ -1690,6 +1692,58 @@ mod tests {
         assert_eq!(
             session.read_with(cx, |session, _| session.settings().model.clone()),
             Some("fast-model".into())
+        );
+
+        store.update(cx, |store, cx| {
+            store.update_list_prefs(
+                |prefs| prefs.model_slots = vec![fast_slot.clone(), plain_slot.clone()],
+                cx,
+            )
+        });
+        let (picker, cx) = cx.add_window_view(|window, cx| {
+            ModelPicker::new(session.clone(), store.clone(), Some(0), window, cx)
+        });
+        let saved_slots = |cx: &mut gpui::VisualTestContext| {
+            store.read_with(cx, |store, _| store.list_prefs().model_slots.clone())
+        };
+        picker.update(cx, |picker, cx| {
+            picker.update_settings(cx, |settings| {
+                settings.reasoning = Some(ReasoningLevel::High)
+            })
+        });
+        let edited_slot = ModelSlot {
+            reasoning: Some(ReasoningLevel::High),
+            ..fast_slot.clone()
+        };
+        assert_eq!(
+            saved_slots(cx),
+            vec![edited_slot.clone(), plain_slot.clone()]
+        );
+
+        cx.update(|_, cx| apply_model_slot(&plain_slot, &session, &store, cx));
+        picker.update(cx, |picker, cx| {
+            picker.update_settings(cx, |settings| settings.permission = PermissionMode::Ask)
+        });
+        assert_eq!(
+            saved_slots(cx),
+            vec![edited_slot, plain_slot.clone()],
+            "matching another capsule leaves the edited one alone"
+        );
+
+        picker.update(cx, |picker, cx| {
+            picker.update_settings(cx, |settings| {
+                settings.reasoning = Some(ReasoningLevel::Low)
+            })
+        });
+        assert_eq!(
+            saved_slots(cx),
+            vec![
+                ModelSlot {
+                    reasoning: Some(ReasoningLevel::Low),
+                    ..plain_slot.clone()
+                },
+                plain_slot
+            ]
         );
     }
 
