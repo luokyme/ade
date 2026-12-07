@@ -37,6 +37,8 @@
 | [decisions/git-panel.md](decisions/git-panel.md) | GITUI | Git 面板分区、历史记录、工作区与历史差异页 |
 | [decisions/build-features.md](decisions/build-features.md) | BUILD | 默认构建包含哪些功能：开发容器默认不编译 |
 | [decisions/mobile-sync.md](decisions/mobile-sync.md) | MOBILE | 手机端对话同步：PWA 客户端、公网中继不存储、仅 TLS 传输、按设备跨项目配对与手机打开项目 |
+| [decisions/chat-model-slots.md](decisions/chat-model-slots.md) | MODELSLOT | 对话输入框模型快捷挡位：挡位内容、数量与交互，取代模型弹出框的收藏 |
+| [decisions/chat-agents.md](decisions/chat-agents.md) | AGENTS | 对话提供的智能体：隐藏 OpenCode 与 Antigravity、新增 MiniMax Code |
 | [decisions/t3-frontend.md](decisions/t3-frontend.md) | T3 | 已废止：T3 Code 前端对接（已移除，对话只保留 Ade 自己的“对话”功能） |
 
 # Rust coding guidelines

@@ -2,9 +2,11 @@ use super::*;
 use crate::{
     AgentKind,
     chat_style::{composer_surface, icon, icon_size_px, tracked_upper, working_animation},
-    session::AgentUpdateStatus,
+    model_picker::{apply_model_slot, current_model_slot, model_slot_target},
+    session::{AgentUpdateStatus, ModelSlot},
 };
 use i18n::t;
+use ui::{ContextMenu, right_click_menu};
 
 const NEW_CHAT_TEXTAREA_MIN: f32 = 76.;
 const TEXTAREA_MAX: f32 = 260.;
@@ -14,6 +16,9 @@ const ACTION_PRIMARY_GAP: f32 = 8.;
 const MODEL_CHIP_PADDING: f32 = 6.;
 const ACTION_INSET: f32 = 12.;
 const MODEL_CHIP_MAX_FRACTION: f32 = 0.45;
+const MODEL_SLOT_HEIGHT: f32 = 28.;
+const MODEL_SLOT_LABEL_MAX: f32 = 120.;
+const MODEL_SLOT_GAP: f32 = 4.;
 const TRAY_RADIUS: f32 = 16.;
 pub(super) const TRAY_SIDE_INSET: f32 = 16.;
 pub(super) const TRAY_COMPOSER_OVERLAP: f32 = 18.;
@@ -115,6 +120,177 @@ impl ChatView {
         .anchor(Anchor::BottomRight)
         .attach(Anchor::TopRight)
         .offset(point(px(0.), px(-6.)))
+    }
+
+    fn render_model_slots(&self, cx: &Context<Self>) -> AnyElement {
+        let session = self.session.read(cx);
+        let store = self.store.read(cx);
+        let kind = session.kind();
+        let current = current_model_slot(session, store);
+        let slots: Vec<ModelSlot> = store
+            .list_prefs()
+            .model_slots
+            .iter()
+            .filter(|slot| slot.agent == kind)
+            .cloned()
+            .collect();
+        let unsaved = current
+            .clone()
+            .filter(|current| !slots.contains(current));
+        h_flex()
+            .min_w_0()
+            .overflow_hidden()
+            .gap(px(MODEL_SLOT_GAP))
+            .children(
+                slots
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, slot)| self.render_model_slot(index, slot, current.clone(), cx)),
+            )
+            .children(unsaved.map(|current| self.render_add_model_slot(current, cx)))
+            .into_any_element()
+    }
+
+    fn render_model_slot(
+        &self,
+        index: usize,
+        slot: ModelSlot,
+        current: Option<ModelSlot>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors();
+        let target = model_slot_target(&slot, self.session.read(cx), self.store.read(cx));
+        let available = target.is_some();
+        let is_active = current.as_ref() == Some(&slot);
+        let label: SharedString = target
+            .map(|model| model.label.into())
+            .unwrap_or_else(|| slot.model.clone().into());
+        let effort = slot.reasoning.map(view::reasoning_label);
+        let title: SharedString = match &effort {
+            Some(effort) => format!("{label} · {effort}").into(),
+            None => label.clone(),
+        };
+        let meta = if available {
+            t!("Right-click to replace or remove")
+        } else {
+            t!("This model is no longer available")
+        };
+        let hover = ink(0.10, cx);
+        let button = h_flex()
+            .id(("agent-model-slot", index))
+            .flex_shrink_0()
+            .h(px(MODEL_SLOT_HEIGHT))
+            .px(px(8.))
+            .gap(px(4.))
+            .rounded_full()
+            .text_size(ui(12.))
+            .font_weight(FontWeight::NORMAL)
+            .map(|this| {
+                if is_active {
+                    this.bg(hover).text_color(colors.text)
+                } else {
+                    this.text_color(colors.text_muted)
+                }
+            })
+            .when(!available, |this| this.opacity(0.45))
+            .when(available, |this| {
+                let session = self.session.clone();
+                let store = self.store.clone();
+                let slot = slot.clone();
+                this.cursor_pointer()
+                    .hover(move |style| style.bg(hover).text_color(colors.text))
+                    .on_click(move |_, _, cx| apply_model_slot(&slot, &session, &store, cx))
+            })
+            .tooltip(move |_, cx| Tooltip::with_meta(title.clone(), None, meta.clone(), cx))
+            .child(
+                div()
+                    .max_w(px(MODEL_SLOT_LABEL_MAX))
+                    .truncate()
+                    .child(label),
+            )
+            .when_some(effort, |this, effort| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .text_color(colors.text_muted.opacity(0.7))
+                        .child(effort),
+                )
+            })
+            .when(slot.fast, |this| {
+                this.child(icon(IconName::AgentFastFilled, px(12.), accent(cx)))
+            });
+        let store = self.store.clone();
+        right_click_menu(("agent-model-slot-menu", index))
+            .trigger(move |_, _, _| button)
+            .menu(move |window, cx| {
+                let store = store.clone();
+                let slot = slot.clone();
+                let replacement = current.clone().filter(|current| *current != slot);
+                ContextMenu::build(window, cx, move |menu, _, _| {
+                    menu.when_some(replacement, |menu, replacement| {
+                        let store = store.clone();
+                        let slot = slot.clone();
+                        menu.entry(t!("Replace with current model"), None, move |_, cx| {
+                            let slot = slot.clone();
+                            let replacement = replacement.clone();
+                            store.update(cx, |store, cx| {
+                                store.update_list_prefs(
+                                    |prefs| {
+                                        if let Some(saved) =
+                                            prefs.model_slots.iter_mut().find(|saved| **saved == slot)
+                                        {
+                                            *saved = replacement;
+                                        }
+                                    },
+                                    cx,
+                                )
+                            })
+                        })
+                    })
+                    .entry(t!("Remove quick slot"), None, move |_, cx| {
+                        let slot = slot.clone();
+                        store.update(cx, |store, cx| {
+                            store.update_list_prefs(
+                                |prefs| prefs.model_slots.retain(|saved| *saved != slot),
+                                cx,
+                            )
+                        })
+                    })
+                })
+            })
+            .anchor(Anchor::BottomLeft)
+            .into_any_element()
+    }
+
+    fn render_add_model_slot(&self, current: ModelSlot, cx: &Context<Self>) -> AnyElement {
+        let hover = ink(0.10, cx);
+        let store = self.store.clone();
+        div()
+            .id("agent-model-slot-add")
+            .flex_none()
+            .size(px(MODEL_SLOT_HEIGHT))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover))
+            .tooltip(Tooltip::text(t!("Save current model as a quick slot")))
+            .child(icon(IconName::Plus, px(14.), cx.theme().colors().text_muted))
+            .on_click(move |_, _, cx| {
+                let current = current.clone();
+                store.update(cx, |store, cx| {
+                    store.update_list_prefs(
+                        |prefs| {
+                            if !prefs.model_slots.contains(&current) {
+                                prefs.model_slots.push(current);
+                            }
+                        },
+                        cx,
+                    )
+                })
+            })
+            .into_any_element()
     }
 
     pub(super) fn render_send_button(&self, cx: &Context<Self>) -> AnyElement {
@@ -247,6 +423,7 @@ impl ChatView {
                 .max_w(gpui::relative(MODEL_CHIP_MAX_FRACTION))
                 .child(self.render_model_chip(window, cx))
         });
+        let model_slots = voice_track.is_none().then(|| self.render_model_slots(cx));
         let trailing = h_flex()
             .min_w_0()
             .gap(px(ACTION_PRIMARY_GAP))
@@ -297,7 +474,8 @@ impl ChatView {
                             .min_w_0()
                             .gap(px(ACTION_PRIMARY_GAP))
                             .child(self.render_attach_button(dictating, cx))
-                            .children(model_picker),
+                            .children(model_picker)
+                            .children(model_slots),
                     )
                     .child(trailing),
             );

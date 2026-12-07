@@ -32,7 +32,17 @@ pub static MINIMAX_CODE: AcpAgent = AcpAgent {
         ReasoningLevel::XHigh,
         ReasoningLevel::Max,
     ],
+    lists_model,
 };
+
+/// Model ids look like `m:minimax:MiniMax-M4:v:thinking`. Over ACP, MiniMax Code 0.8 also offers a
+/// `v:` variant without thinking for models whose thinking is always on, and every prompt on it
+/// fails with "Invalid model reasoning", so only variants with thinking are listed.
+fn lists_model(model: &str) -> bool {
+    model
+        .rsplit_once(":v:")
+        .is_none_or(|(_, variant)| variant == "thinking")
+}
 
 fn install_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
@@ -47,4 +57,14 @@ fn install_paths() -> Vec<PathBuf> {
 
 fn as_is(text: &str) -> &str {
     text
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_variants_with_thinking_are_listed() {
+        assert!(super::lists_model("m:minimax:MiniMax-M4:v:thinking"));
+        assert!(!super::lists_model("m:minimax:MiniMax-M4:v:"));
+        assert!(super::lists_model("custom-model"));
+    }
 }

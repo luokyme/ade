@@ -30,6 +30,7 @@ pub static ANTIGRAVITY: AcpAgent = AcpAgent {
         ReasoningLevel::Medium,
         ReasoningLevel::High,
     ],
+    lists_model: |_| true,
 };
 
 fn install_paths() -> Vec<PathBuf> {

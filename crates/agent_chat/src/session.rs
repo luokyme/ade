@@ -3049,7 +3049,7 @@ pub struct ChatListPrefs {
     pub sort: ChatSort,
     pub compact_rows: bool,
     pub collapsed_sections: Vec<String>,
-    pub favorite_models: Vec<String>,
+    pub model_slots: Vec<ModelSlot>,
     pub dictation_device: Option<String>,
     /// 1.1.11 kept saved messages here; they now live in their own file.
     #[serde(rename = "saved_messages", skip_serializing)]
@@ -3066,15 +3066,13 @@ pub struct SavedMessage {
     pub saved_at: i64,
 }
 
-impl ChatListPrefs {
-    pub fn favorite_key(kind: AgentKind, model_id: &str) -> String {
-        format!("{}:{model_id}", kind.label())
-    }
-
-    pub fn is_favorite(&self, kind: AgentKind, model_id: &str) -> bool {
-        self.favorite_models
-            .contains(&Self::favorite_key(kind, model_id))
-    }
+/// A quick slot beside the composer's model chip that switches to a saved model configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSlot {
+    pub agent: AgentKind,
+    pub model: String,
+    pub reasoning: Option<ReasoningLevel>,
+    pub fast: bool,
 }
 
 pub enum StoreEvent {
@@ -4609,6 +4607,13 @@ impl AgentStore {
         })
         .detach();
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_models_for_test(&mut self, kind: AgentKind, models: Vec<Model>) {
+        let catalog = self.catalogs.entry(kind).or_default();
+        catalog.models = models;
+        catalog.loaded = true;
     }
 
     pub fn models_discovered(&self, kind: AgentKind) -> Option<&[Model]> {

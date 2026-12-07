@@ -34,6 +34,7 @@ static OLDER: AcpAgent = AcpAgent {
     sign_in_hint: "Sign in to Older.",
     command_output: as_is,
     reasoning_levels: &[],
+    lists_model: |_| true,
 };
 
 fn harness() -> AcpHarness {
@@ -756,4 +757,41 @@ async fn lookups_return_before_the_helper_process_exits() {
         started.elapsed() < Duration::from_secs(10),
         "the lookup waited for the helper to exit"
     );
+}
+
+#[tokio::test]
+#[ignore = "spawns the real MiniMax Code CLI; needs install + sign-in + network"]
+async fn live_minimax_code_lists_models_and_answers() {
+    let harness = AcpHarness::new(&agent_harness::minimax::MINIMAX_CODE);
+    let models = harness.models().await.expect("models load");
+    assert!(!models.is_empty());
+    assert!(
+        models.iter().all(|model| model.id.ends_with(":v:thinking")),
+        "variants without thinking always fail, so they stay out of the list: {models:?}"
+    );
+    for model in [None, models.iter().find(|model| model.id.contains("Flash"))] {
+        let model = model.map(|model| model.id.clone());
+        let mut req = request("Reply with exactly the word: pong");
+        req.model = model;
+        req.reasoning = Some(ReasoningLevel::Low);
+        req.permission = PermissionMode::FullAccess;
+        let (controls, _steer, _token) = controls("Allow");
+        let mut stream = harness.run(req, controls).await.expect("run starts");
+        let events = tokio::time::timeout(Duration::from_secs(120), async {
+            let mut events = Vec::new();
+            while let Some(event) = stream.next().await {
+                let event = event.expect("stream event");
+                let done = matches!(event, AgentEvent::Done { .. });
+                events.push(event);
+                if done {
+                    break;
+                }
+            }
+            events
+        })
+        .await
+        .expect("live turn finished in time");
+        assert_eq!(done(&events).0, DoneStatus::Completed, "{events:?}");
+        assert!(texts(&events).to_lowercase().contains("pong"), "{events:?}");
+    }
 }

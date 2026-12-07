@@ -2,7 +2,7 @@ use crate::{
     AgentChatSettings, AgentKind,
     agent_chat_settings::AgentChatModelPickerLayout,
     chat_style::{accent, hairline, ink, mix, popover_card, selected_row, ui},
-    session::{AgentSession, AgentStore, ChatListPrefs, RunSettings},
+    session::{AgentSession, AgentStore, ModelSlot, RunSettings},
 };
 use agent_harness::{Model, ModelOption, PermissionMode, ReasoningLevel, view};
 use editor::Editor;
@@ -48,7 +48,7 @@ const SEGMENT_INSET: f32 = 2.;
 const FULL_SLIDER_LABEL_HEIGHT: f32 = 24.;
 const COMPACT_SETTING_HEIGHT: f32 = 26.;
 const FULL_SETTING_HEIGHT: f32 = 30.;
-const FULL_CHROME_HEIGHT: f32 = 82.;
+const FULL_CHROME_HEIGHT: f32 = 41.;
 const FULL_LIST_HEIGHT: f32 = 216.;
 const FULL_TRAY_MAX_HEIGHT: f32 = 236.;
 const SKELETON_WIDTHS: [f32; 4] = [0.42, 0.58, 0.48, 0.66];
@@ -446,6 +446,74 @@ impl Selection {
             .map(|option| SettingRow::option(self, option))
             .collect()
     }
+
+    fn slot(&self, kind: AgentKind, settings: &RunSettings) -> Option<ModelSlot> {
+        let model = settings
+            .model
+            .clone()
+            .or_else(|| self.model.as_ref().map(|model| model.id.clone()))?;
+        Some(ModelSlot {
+            agent: kind,
+            model,
+            reasoning: self.reasoning,
+            fast: self.fast_on(),
+        })
+    }
+}
+
+/// The chat's current model configuration, in the shape a quick slot saves it.
+pub(crate) fn current_model_slot(session: &AgentSession, store: &AgentStore) -> Option<ModelSlot> {
+    let kind = session.kind();
+    let settings = session.settings();
+    let models = store.picker_models(kind, settings.model.as_deref());
+    Selection::resolve(&models, settings).slot(kind, settings)
+}
+
+pub(crate) fn model_slot_target(
+    slot: &ModelSlot,
+    session: &AgentSession,
+    store: &AgentStore,
+) -> Option<Model> {
+    let models = store.picker_models(slot.agent, session.settings().model.as_deref());
+    view::selected_catalog_model(&models, Some(&slot.model)).cloned()
+}
+
+pub(crate) fn apply_model_slot(
+    slot: &ModelSlot,
+    session: &Entity<AgentSession>,
+    store: &Entity<AgentStore>,
+    cx: &mut App,
+) {
+    let Some(model) = model_slot_target(slot, session.read(cx), store.read(cx)) else {
+        return;
+    };
+    if let Some(previous) = session.read(cx).settings().model.clone() {
+        store.update(cx, |store, _| {
+            store.remember_unlisted_model(slot.agent, &previous)
+        });
+    }
+    let fast = model.options.iter().find_map(|option| {
+        let (on, off) = view::fast_mode_values(option)?;
+        let choice = if slot.fast { on } else { off };
+        Some((option.id.clone(), choice.to_string()))
+    });
+    session.update(cx, |session, cx| {
+        session.update_settings(
+            |settings| {
+                settings.reasoning =
+                    view::clamp_reasoning(slot.reasoning, &model.reasoning_levels);
+                settings.options =
+                    view::offered_options(&model, std::mem::take(&mut settings.options));
+                if let Some((id, choice)) = fast {
+                    settings
+                        .options
+                        .insert(id, serde_json::Value::String(choice));
+                }
+                settings.model = Some(slot.model.clone());
+            },
+            cx,
+        )
+    });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -454,17 +522,10 @@ enum Page {
     Models,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ModelTab {
-    Favorites,
-    Agent,
-}
-
 pub struct ModelPicker {
     session: Entity<AgentSession>,
     store: Entity<AgentStore>,
     page: Page,
-    tab: ModelTab,
     search: Entity<Editor>,
     focus_handle: FocusHandle,
     slider_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -501,7 +562,6 @@ impl ModelPicker {
             session,
             store,
             page: Page::Settings,
-            tab: ModelTab::Agent,
             search,
             focus_handle,
             slider_bounds: Rc::default(),
@@ -1117,34 +1177,10 @@ impl ModelPicker {
             )
     }
 
-    fn toggle_favorite(&self, kind: AgentKind, model_id: &str, cx: &mut Context<Self>) {
-        let key = ChatListPrefs::favorite_key(kind, model_id);
-        self.store.update(cx, |store, cx| {
-            store.update_list_prefs(
-                |prefs| {
-                    if let Some(position) = prefs.favorite_models.iter().position(|id| *id == key) {
-                        prefs.favorite_models.remove(position);
-                    } else {
-                        prefs.favorite_models.push(key);
-                    }
-                },
-                cx,
-            )
-        });
-    }
-
-    fn visible_models(
-        &self,
-        kind: AgentKind,
-        models: &[Model],
-        favorites_only: bool,
-        cx: &Context<Self>,
-    ) -> Vec<Model> {
-        let prefs = self.store.read(cx).list_prefs().clone();
+    fn visible_models(&self, models: &[Model], cx: &Context<Self>) -> Vec<Model> {
         let query = self.search.read(cx).text(cx).trim().to_lowercase();
         models
             .iter()
-            .filter(|model| !favorites_only || prefs.is_favorite(kind, &model.id))
             .filter(|model| {
                 query.is_empty()
                     || model.label.to_lowercase().contains(&query)
@@ -1154,12 +1190,10 @@ impl ModelPicker {
             .collect()
     }
 
-    fn empty_rows(&self, models: &[Model], favorites_only: bool, cx: &Context<Self>) -> AnyElement {
+    fn empty_rows(&self, models: &[Model], cx: &Context<Self>) -> AnyElement {
         let searching = !self.search.read(cx).text(cx).trim().is_empty();
         if searching {
             empty_list_note(t!("No models found"), cx)
-        } else if favorites_only {
-            empty_list_note(t!("No starred models yet – hit a row's star"), cx)
         } else if models.is_empty() {
             skeleton_rows(cx)
         } else {
@@ -1167,71 +1201,19 @@ impl ModelPicker {
         }
     }
 
-    fn render_star(
-        &self,
-        kind: AgentKind,
-        model_id: &str,
-        is_favorite: bool,
-        side: f32,
-        radius: f32,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let star_id = model_id.to_string();
-        div()
-            .id(SharedString::from(format!("picker-star-{model_id}")))
-            .flex_none()
-            .size(px(side))
-            .rounded(px(radius))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(|style| style.bg(ink(0.08, cx)))
-            .tooltip(Tooltip::text(if is_favorite {
-                t!("Remove from favorites")
-            } else {
-                t!("Add to favorites")
-            }))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.toggle_favorite(kind, &star_id, cx)
-            }))
-    }
-
     fn render_compact_row(
         &self,
         kind: AgentKind,
         model: Model,
         is_selected: bool,
-        is_favorite: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let colors = cx.theme().colors();
-        let group: SharedString = format!("picker-row-{}", model.id).into();
-        let star_color = if is_favorite {
-            accent(cx)
-        } else {
-            colors.text_muted
-        };
-        let star = self
-            .render_star(kind, &model.id, is_favorite, 24., 6., cx)
-            .when(!is_favorite, |this| this.visible_on_hover(group.clone()))
-            .child(glyph(
-                if is_favorite {
-                    IconName::AgentStarFilled
-                } else {
-                    IconName::AgentStar
-                },
-                13.,
-                star_color,
-            ));
         let tooltip = model.description.clone();
         let row = h_flex()
-            .id(group.clone())
-            .group(group)
+            .id(SharedString::from(format!("picker-row-{}", model.id)))
             .h(px(COMPACT_ROW_HEIGHT))
-            .pl(px(8.))
-            .pr(px(4.))
+            .px(px(8.))
             .rounded(px(MENU_ITEM_RADIUS))
             .gap(px(8.))
             .cursor_pointer()
@@ -1258,77 +1240,28 @@ impl ModelPicker {
                     .font_weight(FontWeight::NORMAL)
                     .child(model.label.clone()),
             )
-            .child(star)
             .on_click(
                 cx.listener(move |this, _, window, cx| this.pick_model(model.clone(), window, cx)),
             );
         div().pb(px(MENU_GAP)).child(row).into_any_element()
     }
 
-    fn render_full_row(
-        &self,
-        kind: AgentKind,
-        model: Model,
-        is_selected: bool,
-        is_favorite: bool,
-        two_line: bool,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    fn render_full_row(&self, model: Model, is_selected: bool, cx: &Context<Self>) -> AnyElement {
         let colors = cx.theme().colors();
-        let warning = cx.theme().status().warning;
-        let star = self
-            .render_star(kind, &model.id, is_favorite, 22., MENU_ITEM_RADIUS, cx)
-            .child(glyph(
-                if is_favorite {
-                    IconName::AgentStarFilled
-                } else {
-                    IconName::AgentStar
-                },
-                13.,
-                if is_favorite {
-                    warning
-                } else {
-                    colors.text_muted
-                },
-            ));
         let label = div()
+            .flex_1()
+            .min_w_0()
             .truncate()
             .text_size(ui(12.5))
             .font_weight(FontWeight::NORMAL)
             .text_color(colors.text)
             .child(model.label.clone());
-        let body = if two_line {
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.))
-                .child(label.w_full())
-                .child(
-                    h_flex()
-                        .gap(px(6.))
-                        .child(brand_glyph(kind, 11., colors.text_muted))
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(ui(11.))
-                                .text_color(colors.text_muted)
-                                .child(kind.label()),
-                        ),
-                )
-        } else {
-            h_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(6.))
-                .child(label.flex_none().max_w_full())
-        };
         let tooltip = model.description.clone();
         let row = h_flex()
             .id(SharedString::from(format!("picker-row-{}", model.id)))
+            .h(px(COMPACT_ROW_HEIGHT))
             .px(px(8.))
-            .py(px(if two_line { 6. } else { 5. }))
             .rounded(px(MENU_ITEM_RADIUS))
-            .gap(px(10.))
             .cursor_pointer()
             .map(|this| {
                 if is_selected {
@@ -1340,8 +1273,7 @@ impl ModelPicker {
             .when_some(tooltip, |this, tooltip| {
                 this.tooltip(Tooltip::text(tooltip))
             })
-            .child(body)
-            .child(star)
+            .child(label)
             .on_click(
                 cx.listener(move |this, _, window, cx| this.pick_model(model.clone(), window, cx)),
             );
@@ -1379,19 +1311,17 @@ impl ModelPicker {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let muted = cx.theme().colors().text_muted;
-        let prefs = self.store.read(cx).list_prefs().clone();
         let selected_id = selection.model.as_ref().map(|model| model.id.clone());
-        let visible = self.visible_models(kind, models, false, cx);
+        let visible = self.visible_models(models, cx);
         let list_height = compact_list_height(visible.len());
         let rows: Vec<AnyElement> = if visible.is_empty() {
-            vec![self.empty_rows(models, false, cx)]
+            vec![self.empty_rows(models, cx)]
         } else {
             visible
                 .into_iter()
                 .map(|model| {
                     let is_selected = selected_id.as_deref() == Some(model.id.as_str());
-                    let is_favorite = prefs.is_favorite(kind, &model.id);
-                    self.render_compact_row(kind, model, is_selected, is_favorite, cx)
+                    self.render_compact_row(kind, model, is_selected, cx)
                 })
                 .collect()
         };
@@ -1424,45 +1354,6 @@ impl ModelPicker {
             .child(self.render_list_host("picker-model-rows", list_height, rows, cx))
     }
 
-    fn render_tab(
-        &self,
-        id: &'static str,
-        tab: ModelTab,
-        icon: Svg,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let is_viewed = self.tab == tab;
-        div()
-            .id(id)
-            .relative()
-            .size(px(32.))
-            .rounded(px(MENU_ITEM_RADIUS))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .when(!is_viewed, |this| {
-                this.hover(|style| style.bg(ink(0.06, cx)))
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.tab = tab;
-                cx.notify();
-            }))
-            .child(icon)
-            .when(is_viewed, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .bottom(px(-4.))
-                        .left(px(6.))
-                        .right(px(6.))
-                        .h(px(2.))
-                        .rounded(px(1.))
-                        .bg(accent(cx)),
-                )
-            })
-    }
-
     fn render_full(
         &self,
         kind: AgentKind,
@@ -1473,35 +1364,7 @@ impl ModelPicker {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let colors = cx.theme().colors();
-        let prefs = self.store.read(cx).list_prefs().clone();
         let selected_id = selection.model.as_ref().map(|model| model.id.clone());
-        let favorites_only = self.tab == ModelTab::Favorites;
-        let viewed_color = |viewed: bool| {
-            if viewed {
-                colors.text
-            } else {
-                colors.text_muted
-            }
-        };
-        let tabs = h_flex()
-            .flex_none()
-            .h(px(LIST_HEADER_HEIGHT))
-            .px(px(CARD_INSET))
-            .border_b_1()
-            .border_color(hairline(0.08, cx))
-            .gap(px(2.))
-            .child(self.render_tab(
-                "picker-tab-favorites",
-                ModelTab::Favorites,
-                glyph(IconName::AgentStarFilled, 15., viewed_color(favorites_only)),
-                cx,
-            ))
-            .child(self.render_tab(
-                "picker-tab-agent",
-                ModelTab::Agent,
-                brand_glyph(kind, 16., viewed_color(!favorites_only)),
-                cx,
-            ));
         let search_row = h_flex()
             .flex_none()
             .h(px(LIST_HEADER_HEIGHT))
@@ -1517,16 +1380,15 @@ impl ModelPicker {
                     .text_size(ui(13.))
                     .child(self.search.clone()),
             );
-        let visible = self.visible_models(kind, models, favorites_only, cx);
+        let visible = self.visible_models(models, cx);
         let rows: Vec<AnyElement> = if visible.is_empty() {
-            vec![self.empty_rows(models, favorites_only, cx)]
+            vec![self.empty_rows(models, cx)]
         } else {
             visible
                 .into_iter()
                 .map(|model| {
                     let is_selected = selected_id.as_deref() == Some(model.id.as_str());
-                    let is_favorite = prefs.is_favorite(kind, &model.id);
-                    self.render_full_row(kind, model, is_selected, is_favorite, favorites_only, cx)
+                    self.render_full_row(model, is_selected, cx)
                 })
                 .collect()
         };
@@ -1559,7 +1421,6 @@ impl ModelPicker {
         );
         let permission_row = self.render_permission_row(kind, permission, FULL_SETTING_HEIGHT, cx);
         v_flex()
-            .child(tabs)
             .child(search_row)
             .child(self.render_list_host("picker-model-rows", FULL_LIST_HEIGHT, rows, cx))
             .when(tray_height > 0., |this| {
@@ -1735,6 +1596,101 @@ mod tests {
             PermissionMode::Ask
         );
         assert!(picker.read_with(cx, |picker, _| picker.page == Page::Settings));
+    }
+
+    #[gpui::test]
+    async fn model_slots_save_and_restore_model_effort_and_fast_mode(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+        });
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = crate::session::tests::new_store(directory.path(), cx);
+        let choice = |id: &str| agent_harness::ModelOptionChoice {
+            id: id.into(),
+            label: id.into(),
+        };
+        let fast_model = Model {
+            id: "fast-model".into(),
+            label: "Fast Model".into(),
+            description: None,
+            reasoning_levels: vec![
+                ReasoningLevel::Low,
+                ReasoningLevel::Medium,
+                ReasoningLevel::High,
+            ],
+            options: vec![ModelOption {
+                id: "fastMode".into(),
+                label: "Fast".into(),
+                choices: vec![choice("off"), choice("on")],
+                default_choice: "off".into(),
+            }],
+        };
+        let plain_model = Model {
+            id: "plain-model".into(),
+            label: "Plain Model".into(),
+            description: None,
+            reasoning_levels: vec![ReasoningLevel::Low, ReasoningLevel::High],
+            options: Vec::new(),
+        };
+        store.update(cx, |store, _| {
+            store.set_models_for_test(AgentKind::Claude, vec![fast_model, plain_model])
+        });
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        session.update(cx, |session, cx| {
+            session.update_settings(
+                |settings| {
+                    settings.model = Some("fast-model".into());
+                    settings.reasoning = Some(ReasoningLevel::Medium);
+                    settings
+                        .options
+                        .insert("fastMode".into(), serde_json::Value::String("on".into()));
+                },
+                cx,
+            )
+        });
+        let current = |cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| current_model_slot(session.read(cx), store.read(cx)))
+        };
+        let fast_slot = ModelSlot {
+            agent: AgentKind::Claude,
+            model: "fast-model".into(),
+            reasoning: Some(ReasoningLevel::Medium),
+            fast: true,
+        };
+        assert_eq!(current(cx), Some(fast_slot.clone()));
+
+        let plain_slot = ModelSlot {
+            agent: AgentKind::Claude,
+            model: "plain-model".into(),
+            reasoning: Some(ReasoningLevel::High),
+            fast: false,
+        };
+        cx.update(|cx| apply_model_slot(&plain_slot, &session, &store, cx));
+        let settings = session.read_with(cx, |session, _| session.settings().clone());
+        assert_eq!(settings.model.as_deref(), Some("plain-model"));
+        assert_eq!(settings.reasoning, Some(ReasoningLevel::High));
+        assert!(!settings.options.contains_key("fastMode"));
+        assert_eq!(current(cx), Some(plain_slot));
+
+        cx.update(|cx| apply_model_slot(&fast_slot, &session, &store, cx));
+        assert_eq!(current(cx), Some(fast_slot));
+
+        let missing_slot = ModelSlot {
+            agent: AgentKind::Claude,
+            model: "retired-model".into(),
+            reasoning: None,
+            fast: false,
+        };
+        cx.update(|cx| apply_model_slot(&missing_slot, &session, &store, cx));
+        assert_eq!(
+            session.read_with(cx, |session, _| session.settings().model.clone()),
+            Some("fast-model".into())
+        );
     }
 
     #[test]

@@ -553,20 +553,15 @@ impl AgentPanel {
                     }),
                 )
             });
-            // Deleting is only offered for archived chats, so nothing is lost in one step.
-            if archived {
-                menu.entry(t!("Delete…"), None, {
-                    let (id, title) = (id.clone(), title.clone());
-                    action(
-                        &panel,
-                        Box::new(move |panel, window, cx| {
-                            panel.confirm_delete(id.clone(), title.clone(), window, cx)
-                        }),
-                    )
-                })
-            } else {
-                menu
-            }
+            menu.entry(t!("Delete…"), None, {
+                let (id, title) = (id.clone(), title.clone());
+                action(
+                    &panel,
+                    Box::new(move |panel, window, cx| {
+                        panel.confirm_delete(id.clone(), title.clone(), window, cx)
+                    }),
+                )
+            })
         });
         let dismiss = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
             this.row_menu = None;
@@ -841,7 +836,7 @@ impl AgentPanel {
     ) -> AnyElement {
         let colors = cx.theme().colors();
         let text_muted = colors.text_muted;
-        let (key, icon, text, icon_color) = match action {
+        let (key, icon, text, icon_color) = match &action {
             RowAction::SplitRight => (
                 "split",
                 IconName::AgentSplitRight,
@@ -851,27 +846,28 @@ impl AgentPanel {
             RowAction::Pin { pinned } => (
                 "pin",
                 IconName::AgentPin,
-                if pinned {
+                if *pinned {
                     tc!("chat", "Unpin")
                 } else {
                     tc!("chat", "Pin")
                 },
-                if pinned { colors.text } else { text_muted },
+                if *pinned { colors.text } else { text_muted },
             ),
             RowAction::Archive { archived } => (
                 "archive",
-                if archived {
+                if *archived {
                     IconName::AgentUnarchive
                 } else {
                     IconName::AgentArchive
                 },
-                if archived {
+                if *archived {
                     t!("Unarchive")
                 } else {
                     t!("Archive")
                 },
                 text_muted,
             ),
+            RowAction::Delete { .. } => ("delete", IconName::Trash, t!("Erase…"), text_muted),
         };
         let rest = wash(0.10, cx);
         let pressed = wash(0.18, cx);
@@ -903,7 +899,7 @@ impl AgentPanel {
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 this.hovered_row = None;
-                match action {
+                match &action {
                     RowAction::SplitRight => {
                         this.open_session(id.clone(), Some(SplitDirection::Right), window, cx)
                     }
@@ -913,6 +909,9 @@ impl AgentPanel {
                     RowAction::Archive { archived } => this
                         .store
                         .update(cx, |store, cx| store.set_archived(&id, !archived, cx)),
+                    RowAction::Delete { title } => {
+                        this.confirm_delete(id.clone(), title.clone(), window, cx)
+                    }
                 }
             }))
             .tooltip(Tooltip::text(text))
@@ -984,6 +983,14 @@ impl AgentPanel {
                     ))
                 })
                 .child(self.row_action(&id, RowAction::Archive { archived }, compact, cx))
+                .child(self.row_action(
+                    &id,
+                    RowAction::Delete {
+                        title: session.title.clone(),
+                    },
+                    compact,
+                    cx,
+                ))
                 .into_any_element()
         } else {
             match status.label() {
@@ -1747,11 +1754,11 @@ impl RowStatus {
     }
 }
 
-#[derive(Clone, Copy)]
 enum RowAction {
     SplitRight,
     Pin { pinned: bool },
     Archive { archived: bool },
+    Delete { title: SharedString },
 }
 
 fn glyph_rows(cx: &App) -> [Hsla; 3] {

@@ -47,6 +47,9 @@ pub struct AcpAgent {
     pub sign_in_hint: &'static str,
     pub command_output: fn(&str) -> &str,
     pub reasoning_levels: &'static [ReasoningLevel],
+    /// Whether a model the agent offers goes in the model list; some offer variants that always
+    /// fail.
+    pub lists_model: fn(&str) -> bool,
 }
 
 impl AcpAgent {
@@ -210,7 +213,8 @@ impl AcpHarness {
                 let mut config = Config::from_result(&session);
                 let current = config.current(MODEL).map(str::to_owned);
                 let mut models = Vec::new();
-                for (value, name) in config.choices(MODEL) {
+                let offered = config.choices(MODEL).into_iter();
+                for (value, name) in offered.filter(|(value, _)| (agent.lists_model)(value)) {
                     if current.as_deref() != Some(value.as_str()) {
                         config
                             .apply(&client, &mut incoming, &session_id, MODEL, &value)
