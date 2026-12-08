@@ -125,11 +125,21 @@ impl ChatView {
         let target = slot
             .as_ref()
             .and_then(|slot| model_slot_target(slot, session, self.store.read(cx)));
-        let available = slot.is_none() || target.is_some();
+        let described = slot
+            .as_ref()
+            .is_none_or(|slot| self.store.read(cx).describes_model(slot.agent, &slot.model));
+        let pending = slot
+            .as_ref()
+            .is_none_or(|slot| self.store.read(cx).models_pending(slot.agent));
+        let available = slot.is_none() || target.is_some() || pending;
         let label: SharedString = match (&target, &slot) {
-            (Some(model), _) => model.label.clone().into(),
-            (None, Some(slot)) => slot.model.clone().into(),
-            (None, None) => session.kind().label().into(),
+            (Some(model), _) if described => model.label.clone().into(),
+            (_, Some(slot)) => slot
+                .label
+                .clone()
+                .unwrap_or_else(|| slot.model.clone())
+                .into(),
+            (_, None) => session.kind().label().into(),
         };
         let effort = slot
             .as_ref()

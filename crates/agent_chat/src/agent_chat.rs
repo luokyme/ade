@@ -114,15 +114,14 @@ impl AgentKind {
 
     pub(crate) fn has_plan_usage(self) -> bool {
         match self {
-            AgentKind::Claude | AgentKind::Codex => true,
-            AgentKind::Opencode | AgentKind::Antigravity | AgentKind::MinimaxCode => false,
+            AgentKind::Claude | AgentKind::Codex | AgentKind::MinimaxCode => true,
+            AgentKind::Opencode | AgentKind::Antigravity => false,
         }
     }
 
-    /// Claude reports its plan usage while it works, so only Codex is asked with the user's login,
-    /// for the active account and for saved ones alike.
+    /// Claude reports its plan usage while it works; the others are asked with the user's login.
     pub(crate) fn polls_plan_usage(self) -> bool {
-        self == AgentKind::Codex
+        matches!(self, AgentKind::Codex | AgentKind::MinimaxCode)
     }
 }
 

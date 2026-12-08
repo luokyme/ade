@@ -10,6 +10,8 @@ use serde_json::Value;
 use crate::HarnessId;
 
 pub const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const MINIMAX_CN_USAGE_URL: &str = "https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains?business=Agent&device_platform=desktop";
+const MINIMAX_GLOBAL_USAGE_URL: &str = "https://platform.minimax.io/v1/api/openplatform/coding_plan/remains?business=Agent&device_platform=desktop";
 const FIVE_HOUR_WINDOW_SECONDS: i64 = 5 * 60 * 60;
 const WEEKLY_WINDOW_SECONDS: i64 = 7 * 24 * 60 * 60;
 
@@ -66,10 +68,8 @@ impl UsageRequest {
     pub fn parse(&self, harness: HarnessId, body: &Value) -> Option<PlanUsage> {
         let mut usage = match harness {
             HarnessId::Codex => codex_usage_snapshot(body),
-            HarnessId::ClaudeCode
-            | HarnessId::Opencode
-            | HarnessId::Antigravity
-            | HarnessId::MinimaxCode => None,
+            HarnessId::MinimaxCode => minimax_usage_snapshot(body),
+            HarnessId::ClaudeCode | HarnessId::Opencode | HarnessId::Antigravity => None,
         }?;
         if usage.plan_label.is_none() {
             usage.plan_label = self.plan_label.clone();
@@ -88,14 +88,13 @@ pub async fn usage_request(harness: HarnessId) -> Result<UsageRequest, String> {
         }
         HarnessId::Opencode => Err(i18n::translate(OPENCODE_NO_USAGE).to_string()),
         HarnessId::Antigravity => Err(i18n::translate(ANTIGRAVITY_NO_USAGE).to_string()),
-        HarnessId::MinimaxCode => Err(i18n::translate(MINIMAX_CODE_NO_USAGE).to_string()),
+        HarnessId::MinimaxCode => minimax_usage_request(),
     }
 }
 
 pub const CLAUDE_REPORTED_USAGE: &str = i18n::n!("Usage shows up after Claude's next reply.");
 pub const OPENCODE_NO_USAGE: &str = i18n::n!("OpenCode doesn't report plan usage");
 pub const ANTIGRAVITY_NO_USAGE: &str = i18n::n!("Antigravity doesn't report plan usage");
-pub const MINIMAX_CODE_NO_USAGE: &str = i18n::n!("MiniMax Code doesn't report plan usage");
 
 fn codex_usage_request(auth: &Value) -> Result<UsageRequest, String> {
     let Some(tokens) = auth.get("tokens") else {
@@ -116,6 +115,103 @@ fn codex_usage_request(auth: &Value) -> Result<UsageRequest, String> {
                 str_field(tokens, "account_id").unwrap_or_default(),
             ),
         ],
+        plan_label: None,
+    })
+}
+
+/// MiniMax Code keeps its login under `~/.minimax/auth/prod/<region>/`, where the region is the one
+/// it was signed in for (`cn` for minimaxi.com, `en` for minimax.io).
+fn minimax_usage_request() -> Result<UsageRequest, String> {
+    let sign_in = || t!("Sign in to MiniMax Code to see usage").to_string();
+    let root = crate::executable::home_or_current_dir().join(".minimax");
+    let preferred = read_json(&root.join("preferences").join("mcode-region.json"))
+        .and_then(|preferences| str_field(preferences.get("regions")?, "prod"));
+    let access_token = preferred
+        .iter()
+        .map(String::as_str)
+        .chain(["cn", "en"])
+        .find_map(|region| {
+            let auth = read_json(
+                &root
+                    .join("auth")
+                    .join("prod")
+                    .join(region)
+                    .join("mcode-public")
+                    .join("auth.json"),
+            )?;
+            let token = auth
+                .get("records")?
+                .as_object()?
+                .values()
+                .find_map(|record| str_field(record, "accessToken"))?;
+            Some((region == "cn", token))
+        });
+    let (china, access_token) = access_token.ok_or_else(sign_in)?;
+    Ok(UsageRequest {
+        url: if china {
+            MINIMAX_CN_USAGE_URL
+        } else {
+            MINIMAX_GLOBAL_USAGE_URL
+        },
+        headers: vec![("Authorization", format!("Bearer {access_token}"))],
+        plan_label: None,
+    })
+}
+
+/// Reads the `general` entry, which covers the chat models; the others are media quotas.
+fn minimax_usage_snapshot(body: &Value) -> Option<PlanUsage> {
+    let status = body
+        .pointer("/base_resp/status_code")
+        .and_then(Value::as_i64);
+    if status.is_some_and(|status| status != 0) {
+        return None;
+    }
+    let general = body
+        .get("model_remains")?
+        .as_array()?
+        .iter()
+        .find(|entry| {
+            entry
+                .get("model_name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.eq_ignore_ascii_case("general"))
+        })?;
+    let millis = |key: &str| general.get(key).and_then(Value::as_i64);
+    let windows: Vec<UsageWindow> = [
+        ("current_interval", "start_time", "end_time"),
+        ("current_weekly", "weekly_start_time", "weekly_end_time"),
+    ]
+    .into_iter()
+    .filter_map(|(prefix, start, end)| {
+        let field = |name: &str| general.get(format!("{prefix}_{name}"));
+        // Status 3 is a window without a limit.
+        let used_fraction = if field("status").and_then(Value::as_i64) == Some(3) {
+            0.0
+        } else if let Some(remaining) = field("remaining_percent").and_then(Value::as_f64) {
+            1.0 - remaining / 100.0
+        } else {
+            // Despite its name, the usage count is what is left.
+            let total = field("total_count")
+                .and_then(Value::as_f64)
+                .filter(|total| *total > 0.0)?;
+            let left = field("usage_count").and_then(Value::as_f64)?;
+            1.0 - left / total
+        };
+        let ends_at = millis(end);
+        let span = ends_at
+            .zip(millis(start))
+            .map(|(end, start)| (end - start) / 1000)
+            .filter(|span| *span > 0);
+        Some(UsageWindow {
+            label: codex_window_label(span.unwrap_or(0)).to_string(),
+            used_fraction: used_fraction.clamp(0.0, 1.0) as f32,
+            resets_at: ends_at.and_then(DateTime::<Utc>::from_timestamp_millis),
+            window_seconds: span,
+        })
+    })
+    .collect();
+    (!windows.is_empty()).then_some(PlanUsage {
+        windows,
         plan_label: None,
     })
 }
@@ -274,6 +370,51 @@ mod tests {
         assert_eq!(usage.windows[1].window_seconds, Some(WEEKLY_WINDOW_SECONDS));
         assert!((usage.windows[1].used_fraction - 0.8).abs() < 1e-6);
         assert_eq!(codex_window_label(2_592_000), "Month");
+    }
+
+    #[test]
+    fn minimax_reads_the_general_quota_and_treats_unlimited_as_unused() {
+        let usage = minimax_usage_snapshot(&json!({
+            "model_remains": [
+                {
+                    "model_name": "video",
+                    "current_interval_remaining_percent": 0,
+                    "current_weekly_remaining_percent": 0,
+                },
+                {
+                    "model_name": "general",
+                    "start_time": 1796626800000_i64, "end_time": 1796644800000_i64,
+                    "current_interval_status": 1, "current_interval_remaining_percent": 16,
+                    "weekly_start_time": 1796572800000_i64, "weekly_end_time": 1797177600000_i64,
+                    "current_weekly_status": 3, "current_weekly_remaining_percent": 100,
+                },
+            ],
+            "base_resp": { "status_code": 0, "status_msg": "success" },
+        }))
+        .unwrap();
+        assert_eq!(usage.windows.len(), 2);
+        assert_eq!(usage.windows[0].label, "Session");
+        assert!((usage.windows[0].used_fraction - 0.84).abs() < 1e-6);
+        assert_eq!(
+            usage.windows[0].window_seconds,
+            Some(FIVE_HOUR_WINDOW_SECONDS)
+        );
+        assert_eq!(
+            usage.windows[0].resets_at,
+            DateTime::<Utc>::from_timestamp_millis(1796644800000)
+        );
+        assert_eq!(usage.windows[1].label, "Week");
+        assert_eq!(usage.windows[1].used_fraction, 0.0);
+        assert_eq!(usage.windows[1].window_seconds, Some(WEEKLY_WINDOW_SECONDS));
+        assert!(minimax_usage_snapshot(&json!({ "base_resp": { "status_code": 1004 } })).is_none());
+    }
+
+    #[test]
+    #[ignore = "reads the real MiniMax Code login from ~/.minimax"]
+    fn live_minimax_login_is_found() {
+        let request = minimax_usage_request().expect("signed in to MiniMax Code");
+        assert!(request.url.contains("coding_plan/remains"));
+        assert!(request.headers[0].1.len() > "Bearer ".len());
     }
 
     #[test]

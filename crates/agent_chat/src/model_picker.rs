@@ -423,11 +423,19 @@ impl Selection {
             .model
             .clone()
             .or_else(|| self.model.as_ref().map(|model| model.id.clone()))?;
+        // A placeholder for a model the catalog hasn't described is named after its id, which
+        // is no name to keep.
+        let label = self
+            .model
+            .as_ref()
+            .map(|model| model.label.clone())
+            .filter(|label| *label != model);
         Some(ModelSlot {
             agent: kind,
             model,
             reasoning: self.reasoning,
             fast: self.fast_on(),
+            label,
         })
     }
 }
@@ -437,7 +445,14 @@ pub(crate) fn current_model_slot(session: &AgentSession, store: &AgentStore) -> 
     let kind = session.kind();
     let settings = session.settings();
     let models = store.picker_models(kind, settings.model.as_deref());
-    Selection::resolve(&models, settings).slot(kind, settings)
+    let mut slot = Selection::resolve(&models, settings).slot(kind, settings)?;
+    if store.models_pending(kind) && !store.describes_model(kind, &slot.model) {
+        // Clamping against a model the catalog hasn't described yet would drop the reasoning
+        // level and fast mode the chat runs on, and the capsule holding them would stop matching.
+        slot.reasoning = settings.reasoning;
+        slot.fast = view::fast_mode_on(&settings.options);
+    }
+    Some(slot)
 }
 
 pub(crate) fn model_slot_target(
@@ -568,7 +583,10 @@ impl ModelPicker {
                 store.update_list_prefs(
                     |prefs| {
                         if let Some(slot) = prefs.model_slots.get_mut(index) {
-                            *slot = current;
+                            // A model the catalog hasn't named yet must not erase the name the
+                            // capsule already carries.
+                            let label = current.label.clone().or_else(|| slot.label.clone());
+                            *slot = ModelSlot { label, ..current };
                         }
                     },
                     cx,
@@ -1663,6 +1681,7 @@ mod tests {
             model: "fast-model".into(),
             reasoning: Some(ReasoningLevel::Medium),
             fast: true,
+            label: Some("Fast Model".into()),
         };
         assert_eq!(current(cx), Some(fast_slot.clone()));
 
@@ -1671,6 +1690,7 @@ mod tests {
             model: "plain-model".into(),
             reasoning: Some(ReasoningLevel::High),
             fast: false,
+            label: Some("Plain Model".into()),
         };
         cx.update(|cx| apply_model_slot(&plain_slot, &session, &store, cx));
         let settings = session.read_with(cx, |session, _| session.settings().clone());
@@ -1687,6 +1707,7 @@ mod tests {
             model: "retired-model".into(),
             reasoning: None,
             fast: false,
+            label: None,
         };
         cx.update(|cx| apply_model_slot(&missing_slot, &session, &store, cx));
         assert_eq!(
@@ -1745,6 +1766,87 @@ mod tests {
                 plain_slot
             ]
         );
+    }
+
+    #[gpui::test]
+    async fn capsules_stay_matched_before_the_catalog_loads_and_keep_their_names(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+        });
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = crate::session::tests::new_store(directory.path(), cx);
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        session.update(cx, |session, cx| {
+            session.update_settings(
+                |settings| {
+                    settings.model = Some("m:minimax:MiniMax-M4:v:thinking".into());
+                    settings.reasoning = Some(ReasoningLevel::XHigh);
+                    settings
+                        .options
+                        .insert("fastMode".into(), serde_json::Value::String("on".into()));
+                },
+                cx,
+            )
+        });
+        let saved = ModelSlot {
+            agent: AgentKind::Claude,
+            model: "m:minimax:MiniMax-M4:v:thinking".into(),
+            reasoning: Some(ReasoningLevel::XHigh),
+            fast: true,
+            label: None,
+        };
+        store.update(cx, |store, cx| {
+            store.update_list_prefs(|prefs| prefs.model_slots = vec![saved.clone()], cx)
+        });
+        let current = cx.update(|cx| current_model_slot(session.read(cx), store.read(cx)));
+        assert_eq!(
+            current,
+            Some(saved.clone()),
+            "an undiscovered catalog must not unmatch the capsule the chat runs on"
+        );
+        assert_eq!(
+            current.as_ref().and_then(|slot| slot.label.clone()),
+            None,
+            "a placeholder's id is no name to keep"
+        );
+        assert_eq!(
+            current.as_ref(),
+            Some(&ModelSlot {
+                label: Some("MiniMax-M4".into()),
+                ..saved.clone()
+            }),
+            "a capsule's name is not part of the configuration it stands for"
+        );
+
+        store.update(cx, |store, _| {
+            store.set_models_for_test(
+                AgentKind::Claude,
+                vec![Model {
+                    id: "m:minimax:MiniMax-M4:v:thinking".into(),
+                    label: "MiniMax-M4".into(),
+                    description: None,
+                    reasoning_levels: vec![ReasoningLevel::High, ReasoningLevel::XHigh],
+                    options: Vec::new(),
+                }],
+            )
+        });
+        store.update(cx, |store, cx| {
+            store.remember_slot_labels(AgentKind::Claude, cx)
+        });
+        let labels = store.read_with(cx, |store, _| {
+            store
+                .list_prefs()
+                .model_slots
+                .iter()
+                .map(|slot| slot.label.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(labels, vec![Some("MiniMax-M4".to_owned())]);
     }
 
     #[test]

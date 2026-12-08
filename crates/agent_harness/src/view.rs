@@ -371,3 +371,18 @@ pub fn fast_mode_values(option: &crate::ModelOption) -> Option<(&str, &str)> {
     };
     Some((on, off))
 }
+
+/// Whether saved choices turn fast mode on, for a model whose options haven't been discovered
+/// yet; mirrors the ids and choices [`fast_mode_values`] recognizes.
+pub fn fast_mode_on(selections: &serde_json::Map<String, serde_json::Value>) -> bool {
+    selections.iter().any(|(id, choice)| {
+        let Some(choice) = choice.as_str() else {
+            return false;
+        };
+        match id.as_str() {
+            "fastMode" | "fast_mode" => choice == "on",
+            "fast" => choice == "true",
+            _ => choice == "fast",
+        }
+    })
+}

@@ -3067,12 +3067,25 @@ pub struct SavedMessage {
 }
 
 /// A quick slot beside the composer's model chip that switches to a saved model configuration.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Serialize, Deserialize)]
 pub struct ModelSlot {
     pub agent: AgentKind,
     pub model: String,
     pub reasoning: Option<ReasoningLevel>,
     pub fast: bool,
+    /// The model's name when the capsule was saved, so it reads correctly before the catalog
+    /// loads; not part of the configuration a capsule stands for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl PartialEq for ModelSlot {
+    fn eq(&self, other: &Self) -> bool {
+        self.agent == other.agent
+            && self.model == other.model
+            && self.reasoning == other.reasoning
+            && self.fast == other.fast
+    }
 }
 
 pub enum StoreEvent {
@@ -3222,6 +3235,8 @@ struct ModelCatalog {
     models: Vec<Model>,
     fallback: Vec<Model>,
     loaded: bool,
+    /// Discovery finished, whether or not it found anything.
+    attempted: bool,
     _task: Option<Task<()>>,
 }
 
@@ -3709,6 +3724,48 @@ impl AgentStore {
             .map(|catalog| catalog.models.as_slice())
     }
 
+    /// Whether discovery may still add models for this agent, so one it doesn't list yet isn't
+    /// known to be gone.
+    pub(crate) fn models_pending(&self, kind: AgentKind) -> bool {
+        self.catalogs
+            .get(&kind)
+            .is_none_or(|catalog| !catalog.attempted)
+    }
+
+    /// Whether the catalog or its fallback lists this model, rather than it only being a
+    /// placeholder for one a chat selected.
+    pub(crate) fn describes_model(&self, kind: AgentKind, id: &str) -> bool {
+        agent_harness::view::selected_catalog_model(self.models(kind), Some(id)).is_some()
+    }
+
+    /// Saves the names the catalog gives the models capsules already hold, so they read
+    /// correctly before the next catalog load.
+    pub(crate) fn remember_slot_labels(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
+        let models = self.picker_models(kind, None);
+        let label_of = |slot: &ModelSlot| {
+            (slot.agent == kind)
+                .then(|| agent_harness::view::selected_catalog_model(&models, Some(&slot.model)))
+                .flatten()
+                .map(|model| model.label.clone())
+        };
+        let stale = self.list_prefs.model_slots.iter().any(|slot| {
+            label_of(slot).is_some_and(|label| slot.label.as_deref() != Some(label.as_str()))
+        });
+        if !stale {
+            return;
+        }
+        self.update_list_prefs(
+            |prefs| {
+                for slot in &mut prefs.model_slots {
+                    if let Some(label) = label_of(slot) {
+                        slot.label = Some(label);
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
     pub fn ensure_models(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
         let harness = self.harness(kind);
         let env_loaded = shell_env_is_loaded(cx);
@@ -3745,8 +3802,10 @@ impl AgentStore {
                 let catalog = this.catalogs.entry(kind).or_default();
                 catalog.fallback = fallback;
                 catalog.loaded = !models.is_empty();
+                catalog.attempted = true;
                 catalog.models = models;
                 catalog._task = None;
+                this.remember_slot_labels(kind, cx);
                 cx.notify();
             })
             .log_err();
@@ -4614,6 +4673,7 @@ impl AgentStore {
         let catalog = self.catalogs.entry(kind).or_default();
         catalog.models = models;
         catalog.loaded = true;
+        catalog.attempted = true;
     }
 
     pub fn models_discovered(&self, kind: AgentKind) -> Option<&[Model]> {
