@@ -851,26 +851,35 @@ impl TitleBar {
                 ))
             })
             .trigger_with_tooltip(
-                Button::new("project_name_trigger", display_name)
-                    .label_size(LabelSize::Small)
+                ButtonLike::new("project_name_trigger")
+                    .aria_label(display_name.clone())
                     .tab_index(0isize)
                     .when_some(activity, |this, activity| {
                         this.aria_description(recent_projects::activity_label(activity))
-                            .start_icon(
-                                Icon::new(IconName::Circle)
-                                    .size(IconSize::XSmall)
-                                    .color(recent_projects::activity_color(activity)),
+                    })
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Label::new(display_name)
+                                    .size(LabelSize::Small)
+                                    .when(!is_project_selected, |label| label.color(Color::Muted)),
                             )
-                    })
-                    .when(self.worktree_count(cx) > 1, |this| {
-                        this.end_icon(
-                            Icon::new(IconName::ChevronDown)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
-                    })
-                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                    .when(!is_project_selected, |s| s.color(Color::Muted)),
+                            .when_some(activity, |this, activity| {
+                                this.child(
+                                    Indicator::dot()
+                                        .color(recent_projects::activity_color(activity)),
+                                )
+                            })
+                            .when(self.worktree_count(cx) > 1, |this| {
+                                this.child(
+                                    Icon::new(IconName::ChevronDown)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Muted),
+                                )
+                            }),
+                    )
+                    .selected_style(ButtonStyle::Tinted(TintColor::Accent)),
                 move |_window, cx| {
                     let action = ade_actions::OpenRecent::default();
                     if let Some(activity) = activity {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     chat_style::{composer_surface, icon, tracked_upper, working_animation},
-    model_picker::{apply_model_slot, current_model_slot, model_slot_target},
+    model_picker::{apply_model_slot, current_model_slot, model_slot_label, model_slot_target},
     session::{AgentUpdateStatus, ModelSlot},
 };
 use i18n::t;
@@ -132,14 +132,9 @@ impl ChatView {
             .as_ref()
             .is_none_or(|slot| self.store.read(cx).models_pending(slot.agent));
         let available = slot.is_none() || target.is_some() || pending;
-        let label: SharedString = match (&target, &slot) {
-            (Some(model), _) if described => model.label.clone().into(),
-            (_, Some(slot)) => slot
-                .label
-                .clone()
-                .unwrap_or_else(|| slot.model.clone())
-                .into(),
-            (_, None) => session.kind().label().into(),
+        let label: SharedString = match &slot {
+            Some(slot) => model_slot_label(slot, target.as_ref(), described).into(),
+            None => session.kind().label().into(),
         };
         let effort = slot
             .as_ref()
@@ -176,6 +171,7 @@ impl ChatView {
             .child(
                 div()
                     .max_w(px(MODEL_SLOT_LABEL_MAX))
+                    .min_w_0()
                     .truncate()
                     .child(label.clone()),
             )
@@ -227,7 +223,6 @@ impl ChatView {
         };
         let capsule = div()
             .id(("agent-model-slot-capsule", element_index))
-            .flex_none()
             .rounded_full()
             .tooltip(move |_, cx| match &meta {
                 Some(meta) => Tooltip::with_meta(title.clone(), None, meta.clone(), cx),

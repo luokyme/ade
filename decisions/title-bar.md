@@ -60,3 +60,11 @@
 - 理由：恢复项目入口与文件标签各自原来的位置。紧凑标签沿用 TITLEBAR-008 的样式，以便在同一行显示更多文件名。
 - 依据：用户 2026-11-23 要求精准回退将文件标签移入标题栏，以及交换导航与项目入口并靠左显示的改动。对应的原布局依据见 TITLEBAR-003、TITLEBAR-004。
 - 关联：TITLEBAR-002、GITUI-001、`crates/title_bar/src/title_bar.rs`、`crates/workspace/src/dock.rs`、`crates/workspace/src/pane.rs`、`crates/ui/src/components/tab.rs`。
+
+### TITLEBAR-010 打开的项目状态指示点位于项目名称右侧
+
+- 状态：有效
+- 决策：标题栏“打开的项目”入口及项目标签、打开项目列表中的智能体状态指示点，一律显示在项目名称右侧；当前项目入口同时显示下拉箭头时，指示点位于名称与箭头之间。
+- 理由：所有项目的状态指示位置一致，便于在多项目间对照。
+- 依据：用户 2026-12-08 明确要求“'打开的项目'的状态指示点，以该一律显示在项目名称的右侧”。
+- 关联：TITLEBAR-009、`crates/title_bar/src/title_bar.rs`、`crates/recent_projects/src/recent_projects.rs`。

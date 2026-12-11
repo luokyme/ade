@@ -3637,6 +3637,13 @@ impl AgentStore {
                             this.update_list_prefs(|_| {}, cx);
                         }
                     }
+                    // A catalog may have named its models before the saved capsules arrived,
+                    // so the capsules only learn their names now.
+                    for kind in AgentKind::ALL {
+                        if this.catalogs.get(&kind).is_some_and(|catalog| catalog.loaded) {
+                            this.remember_slot_labels(kind, cx);
+                        }
+                    }
                     if let Some(saved_messages) = saved_messages {
                         this.saved_messages = saved_messages;
                     }
@@ -3697,7 +3704,7 @@ impl AgentStore {
             if agent_harness::view::selected_catalog_model(&models, Some(id)).is_none() {
                 models.push(Model {
                     id: id.to_owned(),
-                    label: id.to_owned(),
+                    label: agent_harness::view::model_short_name(id).to_owned(),
                     description: None,
                     reasoning_levels: Vec::new(),
                     options: Vec::new(),

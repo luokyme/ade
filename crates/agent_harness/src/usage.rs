@@ -159,6 +159,7 @@ fn minimax_usage_request() -> Result<UsageRequest, String> {
 }
 
 /// Reads the `general` entry, which covers the chat models; the others are media quotas.
+/// Windows the plan doesn't limit are left out, so only real quotas are shown.
 fn minimax_usage_snapshot(body: &Value) -> Option<PlanUsage> {
     let status = body
         .pointer("/base_resp/status_code")
@@ -185,9 +186,11 @@ fn minimax_usage_snapshot(body: &Value) -> Option<PlanUsage> {
     .filter_map(|(prefix, start, end)| {
         let field = |name: &str| general.get(format!("{prefix}_{name}"));
         // Status 3 is a window without a limit.
-        let used_fraction = if field("status").and_then(Value::as_i64) == Some(3) {
-            0.0
-        } else if let Some(remaining) = field("remaining_percent").and_then(Value::as_f64) {
+        if field("status").and_then(Value::as_i64) == Some(3) {
+            return None;
+        }
+        let used_fraction = if let Some(remaining) = field("remaining_percent").and_then(Value::as_f64)
+        {
             1.0 - remaining / 100.0
         } else {
             // Despite its name, the usage count is what is left.
@@ -210,7 +213,7 @@ fn minimax_usage_snapshot(body: &Value) -> Option<PlanUsage> {
         })
     })
     .collect();
-    (!windows.is_empty()).then_some(PlanUsage {
+    Some(PlanUsage {
         windows,
         plan_label: None,
     })
@@ -373,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn minimax_reads_the_general_quota_and_treats_unlimited_as_unused() {
+    fn minimax_reads_the_general_quota_and_leaves_out_unlimited_windows() {
         let usage = minimax_usage_snapshot(&json!({
             "model_remains": [
                 {
@@ -392,7 +395,7 @@ mod tests {
             "base_resp": { "status_code": 0, "status_msg": "success" },
         }))
         .unwrap();
-        assert_eq!(usage.windows.len(), 2);
+        assert_eq!(usage.windows.len(), 1);
         assert_eq!(usage.windows[0].label, "Session");
         assert!((usage.windows[0].used_fraction - 0.84).abs() < 1e-6);
         assert_eq!(
@@ -403,9 +406,18 @@ mod tests {
             usage.windows[0].resets_at,
             DateTime::<Utc>::from_timestamp_millis(1796644800000)
         );
-        assert_eq!(usage.windows[1].label, "Week");
-        assert_eq!(usage.windows[1].used_fraction, 0.0);
-        assert_eq!(usage.windows[1].window_seconds, Some(WEEKLY_WINDOW_SECONDS));
+
+        let unlimited = minimax_usage_snapshot(&json!({
+            "model_remains": [
+                {
+                    "model_name": "general",
+                    "current_interval_status": 3, "current_weekly_status": 3,
+                },
+            ],
+            "base_resp": { "status_code": 0, "status_msg": "success" },
+        }))
+        .unwrap();
+        assert!(unlimited.windows.is_empty());
         assert!(minimax_usage_snapshot(&json!({ "base_resp": { "status_code": 1004 } })).is_none());
     }
 

@@ -49,12 +49,71 @@ fn tool_chip_content_raw(call: &crate::ToolCall) -> (SharedString, String) {
             )
         }
         ToolCall::Mcp { server, tool, .. } => ("MCP".into(), format!("{server} · {tool}")),
-        ToolCall::Unknown { name, .. } => match name.strip_prefix("Agent: ") {
+        ToolCall::Unknown { name, input } => match name.strip_prefix("Agent: ") {
             Some(description) => (t!("Agent"), description.to_owned()),
             None if name == "Agent" => (t!("Agent"), String::new()),
-            None => (t!("Tool"), tool_name_label(name)),
+            None => {
+                let name = tool_name_label(name);
+                match input.as_ref().and_then(input_summary) {
+                    Some(summary) => (t!("Tool"), format!("{name} · {summary}")),
+                    None => (t!("Tool"), name),
+                }
+            }
         },
     }
+}
+
+/// A tool's arguments in one line: the field that identifies the call when there is one,
+/// otherwise the first few fields as `key: value`.
+fn input_summary(input: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    const IDENTIFYING: [&str; 9] = [
+        "command",
+        "path",
+        "file_path",
+        "filePath",
+        "pattern",
+        "query",
+        "url",
+        "prompt",
+        "description",
+    ];
+    let object = input.as_object().filter(|object| !object.is_empty())?;
+    if let Some(text) = IDENTIFYING
+        .iter()
+        .filter_map(|key| object.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|text| !text.is_empty())
+    {
+        return Some(text.to_owned());
+    }
+    let mut parts = Vec::new();
+    for (key, value) in object {
+        let text = match value {
+            Value::String(text) => text.trim().to_owned(),
+            Value::Number(number) => number.to_string(),
+            Value::Bool(flag) => flag.to_string(),
+            Value::Array(items) => items
+                .iter()
+                .filter_map(|item| {
+                    item.get("content")
+                        .or_else(|| item.get("text"))
+                        .and_then(Value::as_str)
+                })
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ => continue,
+        };
+        if text.is_empty() {
+            continue;
+        }
+        parts.push(format!("{key}: {text}"));
+        if parts.len() == 3 {
+            break;
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 fn tool_name_label(name: &str) -> String {
@@ -243,6 +302,21 @@ pub fn selected_catalog_model<'a>(
     }
 }
 
+/// A model's name when no catalog names it. Ids carrying a routing prefix and a variant
+/// suffix, such as `m:minimax:MiniMax-M4:v:thinking`, are named after the model itself.
+pub fn model_short_name(id: &str) -> &str {
+    let mut name = id;
+    if let Some(rest) = name.strip_prefix("m:") {
+        if let Some((_, rest)) = rest.split_once(':') {
+            name = rest;
+        }
+    }
+    if let Some((model, _)) = name.split_once(":v:") {
+        name = model;
+    }
+    if name.is_empty() { id } else { name }
+}
+
 pub fn default_reasoning(ladder: &[crate::ReasoningLevel]) -> Option<crate::ReasoningLevel> {
     if ladder.contains(&crate::ReasoningLevel::High) {
         return Some(crate::ReasoningLevel::High);
@@ -385,4 +459,45 @@ pub fn fast_mode_on(selections: &serde_json::Map<String, serde_json::Value>) -> 
             _ => choice == "fast",
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn model_ids_fall_back_to_the_model_they_name() {
+        assert_eq!(
+            super::model_short_name("m:minimax:MiniMax-M4:v:thinking"),
+            "MiniMax-M4"
+        );
+        assert_eq!(
+            super::model_short_name("m:minimax:MiniMax-M3.1-Flash:v:"),
+            "MiniMax-M3.1-Flash"
+        );
+        assert_eq!(super::model_short_name("m:minimax:MiniMax-M4"), "MiniMax-M4");
+        assert_eq!(super::model_short_name("claude-opus-5-5"), "claude-opus-5-5");
+        assert_eq!(super::model_short_name("m:solo"), "m:solo");
+    }
+
+    #[test]
+    fn an_unknown_tool_names_the_argument_that_identifies_it() {
+        let detail = |input: serde_json::Value| {
+            let (_, detail) = super::tool_chip_content(&crate::ToolCall::Unknown {
+                name: "glob".into(),
+                input: Some(input),
+            });
+            detail
+        };
+        assert_eq!(
+            detail(serde_json::json!({ "pattern": "*.txt" })),
+            "glob · *.txt"
+        );
+        assert_eq!(
+            detail(serde_json::json!({ "command": "ls", "description": "List" })),
+            "glob · ls"
+        );
+        assert_eq!(
+            detail(serde_json::json!({ "todos": [{ "content": "check", "status": "pending" }] })),
+            "glob · todos: check"
+        );
+    }
 }

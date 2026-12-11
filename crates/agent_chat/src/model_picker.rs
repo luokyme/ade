@@ -464,6 +464,18 @@ pub(crate) fn model_slot_target(
     view::selected_catalog_model(&models, Some(&slot.model)).cloned()
 }
 
+/// The name a capsule shows for its model: the catalog's name, the name the capsule was
+/// saved with, or a name derived from the model's id when neither is known.
+pub(crate) fn model_slot_label(slot: &ModelSlot, target: Option<&Model>, described: bool) -> String {
+    match target {
+        Some(model) if described => model.label.clone(),
+        _ => slot
+            .label
+            .clone()
+            .unwrap_or_else(|| view::model_short_name(&slot.model).to_owned()),
+    }
+}
+
 pub(crate) fn apply_model_slot(
     slot: &ModelSlot,
     session: &Entity<AgentSession>,
@@ -1811,8 +1823,8 @@ mod tests {
         );
         assert_eq!(
             current.as_ref().and_then(|slot| slot.label.clone()),
-            None,
-            "a placeholder's id is no name to keep"
+            Some("MiniMax-M4".to_owned()),
+            "a name derived from the model's id is worth keeping"
         );
         assert_eq!(
             current.as_ref(),
@@ -1847,6 +1859,46 @@ mod tests {
                 .collect::<Vec<_>>()
         });
         assert_eq!(labels, vec![Some("MiniMax-M4".to_owned())]);
+    }
+
+    #[test]
+    fn capsules_read_by_the_name_the_model_carries() {
+        let slot = ModelSlot {
+            agent: AgentKind::MinimaxCode,
+            model: "m:minimax:MiniMax-M4:v:thinking".into(),
+            reasoning: None,
+            fast: false,
+            label: None,
+        };
+        assert_eq!(
+            model_slot_label(&slot, None, false),
+            "MiniMax-M4",
+            "a model no catalog has described still reads by name"
+        );
+        assert_eq!(
+            model_slot_label(
+                &ModelSlot {
+                    label: Some("M4 · thinking".into()),
+                    ..slot.clone()
+                },
+                None,
+                false
+            ),
+            "M4 · thinking",
+            "the name a capsule was saved with outlives the catalog"
+        );
+        let catalog = Model {
+            id: slot.model.clone(),
+            label: "M4 · thinking".into(),
+            description: None,
+            reasoning_levels: Vec::new(),
+            options: Vec::new(),
+        };
+        assert_eq!(
+            model_slot_label(&slot, Some(&catalog), true),
+            "M4 · thinking",
+            "the catalog names the model once it knows it"
+        );
     }
 
     #[test]

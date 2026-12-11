@@ -1,11 +1,14 @@
 use std::collections::{HashMap, HashSet};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::{
     AgentEvent, ExternalSession, ReasoningLevel, SlashCommand, TodoItem, TodoStatus, ToolCall,
     ToolDiff,
 };
+
+/// The fields that describe a call; everything else in an update only carries its result.
+const CALL_FIELDS: [&str; 6] = ["kind", "name", "title", "rawInput", "args", "locations"];
 
 pub(super) struct Feed {
     history: bool,
@@ -14,6 +17,10 @@ pub(super) struct Feed {
     pending_prompt: Option<String>,
     // Later updates to a tool call may leave out its kind.
     kinds: HashMap<String, String>,
+    // The describing fields of every call so far, since later updates may leave some out.
+    calls: HashMap<String, Value>,
+    // Calls that started without arguments, which a later update may still supply.
+    unresolved: HashSet<String>,
     finished: HashSet<String>,
     command_output: fn(&str) -> &str,
 }
@@ -26,6 +33,8 @@ impl Feed {
             text_open: false,
             pending_prompt: None,
             kinds: HashMap::new(),
+            calls: HashMap::new(),
+            unresolved: HashSet::new(),
             finished: HashSet::new(),
             command_output,
         }
@@ -149,13 +158,27 @@ impl Feed {
         if self.finished.contains(id) {
             return;
         }
-        if !self.kinds.contains_key(id) {
+        let started = !self.kinds.contains_key(id);
+        if started {
             self.kinds
                 .insert(id.to_owned(), str_at(update, "kind").to_owned());
             self.close_text(events);
+        }
+        let call = self.describe(id, update);
+        if started {
+            if !has_arguments(&call) {
+                self.unresolved.insert(id.to_owned());
+            }
             events.push(AgentEvent::ToolCall {
                 id: id.to_owned(),
-                call: tool_call(update),
+                call: tool_call(&call),
+            });
+        } else if self.unresolved.contains(id) && has_arguments(&call) {
+            // Agents that announce a call before its arguments arrive get their row filled in here.
+            self.unresolved.remove(id);
+            events.push(AgentEvent::ToolCall {
+                id: id.to_owned(),
+                call: tool_call(&call),
             });
         }
         let status = str_at(update, "status");
@@ -163,6 +186,9 @@ impl Feed {
             self.finished.insert(id.to_owned());
             let kind = self.kinds.get(id).map_or("", String::as_str);
             let (output, diff) = tool_output(update, kind, self.command_output);
+            // Arguments can be large, and nothing reads them once the call is done.
+            self.calls.remove(id);
+            self.unresolved.remove(id);
             events.push(AgentEvent::ToolResult {
                 id: id.to_owned(),
                 is_error: status == "failed"
@@ -174,6 +200,22 @@ impl Feed {
                 diff,
             });
         }
+    }
+
+    /// The call as described by this update and the ones before it.
+    fn describe(&mut self, id: &str, update: &Value) -> Value {
+        let call = self
+            .calls
+            .entry(id.to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let (Some(known), Some(new)) = (call.as_object_mut(), update.as_object()) {
+            for field in CALL_FIELDS {
+                if let Some(value) = new.get(field) {
+                    known.insert(field.to_owned(), value.clone());
+                }
+            }
+        }
+        call.clone()
     }
 }
 
@@ -210,6 +252,14 @@ fn tool_input(update: &Value) -> Option<&Value> {
         .get("rawInput")
         .or_else(|| update.get("args"))
         .filter(|input| input.is_object())
+}
+
+fn has_arguments(update: &Value) -> bool {
+    tool_input(update).is_some()
+        || update
+            .pointer("/locations/0/path")
+            .and_then(Value::as_str)
+            .is_some_and(|path| !path.is_empty())
 }
 
 fn tool_path(update: &Value) -> Option<String> {
@@ -336,6 +386,20 @@ fn tool_output(
                     });
             }
             _ => {}
+        }
+    }
+    if texts.is_empty() {
+        // Agents that report a result only through `rawOutput` keep its text blocks here.
+        for item in update
+            .pointer("/rawOutput/content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let text = str_at(item, "text");
+            if str_at(item, "type") == "text" && !text.is_empty() {
+                texts.push(text.to_owned());
+            }
         }
     }
     if texts.is_empty()
@@ -588,6 +652,86 @@ mod tests {
             events.last(),
             Some(AgentEvent::ToolResult { is_error: true, .. })
         ));
+    }
+
+    /// MiniMax Code announces a call with only its name and kind, then sends the arguments.
+    #[test]
+    fn a_call_announced_without_arguments_is_described_again_once_they_arrive() {
+        let mut feed = Feed::live("m".into(), as_is);
+        let mut events = feed.update(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_1",
+            "title": "bash",
+            "name": "bash",
+            "kind": "execute",
+        }));
+        assert_eq!(
+            events,
+            vec![AgentEvent::ToolCall {
+                id: "call_1".into(),
+                call: ToolCall::Exec {
+                    command: "bash".into()
+                },
+            }]
+        );
+        events = feed.update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_1",
+            "status": "in_progress",
+            "rawInput": { "command": "echo hi", "description": "Echo hi" },
+        }));
+        assert_eq!(
+            events,
+            vec![AgentEvent::ToolCall {
+                id: "call_1".into(),
+                call: ToolCall::Exec {
+                    command: "echo hi".into()
+                },
+            }]
+        );
+        events = feed.update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_1",
+            "status": "completed",
+            "rawOutput": { "content": [{ "type": "text", "text": "hi\n" }] },
+        }));
+        assert_eq!(
+            events,
+            vec![AgentEvent::ToolResult {
+                id: "call_1".into(),
+                is_error: false,
+                output: Some("hi\n".into()),
+                diff: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_call_that_starts_with_arguments_is_described_once() {
+        let mut feed = Feed::live("m".into(), as_is);
+        let mut events = feed.update(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_1",
+            "title": "read",
+            "name": "read",
+            "kind": "read",
+            "rawInput": { "path": "README.md" },
+        }));
+        events.extend(feed.update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_1",
+            "status": "in_progress",
+            "rawInput": { "path": "README.md" },
+        })));
+        assert_eq!(
+            events,
+            vec![AgentEvent::ToolCall {
+                id: "call_1".into(),
+                call: ToolCall::ReadFile {
+                    path: "README.md".into()
+                },
+            }]
+        );
     }
 
     #[test]
