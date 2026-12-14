@@ -1228,6 +1228,8 @@ pub struct AgentSession {
     pending_entries_save: Option<PendingSave>,
     unfinished_writes: Arc<()>,
     active_at: Instant,
+    bot_memory: Option<crate::bots::MemoryGuard>,
+    bot_memory_task: Task<()>,
 }
 
 impl EventEmitter<SessionEvent> for AgentSession {}
@@ -1312,6 +1314,8 @@ impl AgentSession {
             pending_entries_save: None,
             unfinished_writes: Arc::new(()),
             active_at: Instant::now(),
+            bot_memory: None,
+            bot_memory_task: Task::ready(()),
         }
     }
 
@@ -2228,6 +2232,8 @@ impl AgentSession {
             chrome: AgentChatSettings::get_global(cx).claude_in_chrome,
             drop_prompt,
             ephemeral: false,
+            instructions: None,
+            extra_dirs: Vec::new(),
         };
         let (steering_tx, steering_rx) = tokio::sync::mpsc::channel(32);
         let interrupt = CancellationToken::new();
@@ -2251,10 +2257,29 @@ impl AgentSession {
             stop_task: stop_task_rx,
         };
 
-        let run = spawn_agent_work(cx, async move { harness.run(request, controls).await });
+        self.bot_memory = None;
+        let bot_home = crate::bots::bot_home(&self.metadata.cwd);
+        let run = spawn_agent_work(cx, async move {
+            let mut request = request;
+            let bot_memory = match bot_home {
+                Some(home) => crate::bots::prepare_run(&home, &mut request)
+                    .context("preparing the bot's identity and memory")?,
+                None => None,
+            };
+            let stream = harness.run(request, controls).await?;
+            anyhow::Ok((stream, bot_memory))
+        });
         let events = cx.spawn(async move |this, cx| {
             let stream = match run.await {
-                Ok(Ok(stream)) => stream,
+                Ok(Ok((stream, bot_memory))) => {
+                    if this
+                        .update(cx, |this, _| this.bot_memory = bot_memory)
+                        .is_err()
+                    {
+                        return;
+                    }
+                    stream
+                }
                 Ok(Err(error)) => {
                     this.update(cx, |this, cx| this.fail_run(error.to_string(), cx))
                         .log_err();
@@ -2303,6 +2328,36 @@ impl AgentSession {
             _events: events,
         });
         cx.notify();
+    }
+
+    fn guard_bot_memory(&mut self, cx: &mut Context<Self>) {
+        let Some(guard) = self.bot_memory.clone() else {
+            return;
+        };
+        self.bot_memory_task = cx.spawn(async move |this, cx| {
+            let checked = cx
+                .background_spawn(
+                    async move { crate::bots::guard_memory(&guard.home, &guard.snapshot) },
+                )
+                .await;
+            this.update(cx, |this, cx| match checked {
+                Ok(snapshot) => {
+                    if let Some(guard) = this.bot_memory.as_mut() {
+                        guard.snapshot = snapshot;
+                    }
+                }
+                Err(error) => this.push_notice(
+                    t!(
+                        "Ade couldn't check this bot's memory: {error}",
+                        error = format!("{error:#}")
+                    )
+                    .to_string(),
+                    true,
+                    cx,
+                ),
+            })
+            .log_err();
+        });
     }
 
     fn apply_run_inputs(
@@ -2546,6 +2601,7 @@ impl AgentSession {
                 if let Some(session_id) = session_id.filter(|id| !id.is_empty()) {
                     self.set_native_session_id(session_id, cx);
                 }
+                self.guard_bot_memory(cx);
                 self.working = self.prompt_after_stop.is_some();
                 self.compacting = false;
                 self.transcript.text_block_open = false;

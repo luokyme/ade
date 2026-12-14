@@ -157,6 +157,12 @@ pub struct RunRequest {
     /// The agent doesn't keep this run as a saved chat.
     #[serde(default)]
     pub ephemeral: bool,
+    /// Text added to the agent's own system prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// Absolute directories outside `cwd` the agent may read and write.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

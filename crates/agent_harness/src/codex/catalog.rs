@@ -38,11 +38,17 @@ pub(crate) fn sandbox_policy_type(sandbox: SandboxLevel) -> &'static str {
     }
 }
 
-pub(crate) fn sandbox_policy_value(sandbox: SandboxLevel) -> serde_json::Value {
+pub(crate) fn sandbox_policy_value(
+    sandbox: SandboxLevel,
+    writable_roots: &[String],
+) -> serde_json::Value {
     let mut policy = serde_json::Map::new();
     policy.insert("type".into(), sandbox_policy_type(sandbox).into());
     if matches!(sandbox, SandboxLevel::WorkspaceWrite) {
         policy.insert("networkAccess".into(), true.into());
+        if !writable_roots.is_empty() {
+            policy.insert("writableRoots".into(), writable_roots.into());
+        }
     }
     serde_json::Value::Object(policy)
 }
@@ -243,5 +249,27 @@ mod tests {
         assert_eq!(daybreak.label, "Daybreak Blue");
         assert!(daybreak.reasoning_levels.contains(&ReasoningLevel::Ultra));
         assert!(daybreak.options.is_empty());
+    }
+
+    #[test]
+    fn writable_roots_only_widen_workspace_write() {
+        let roots = vec!["/work/a".to_string()];
+        assert_eq!(
+            sandbox_policy_value(SandboxLevel::WorkspaceWrite, &roots),
+            serde_json::json!({
+                "type": "workspaceWrite",
+                "networkAccess": true,
+                "writableRoots": ["/work/a"],
+            })
+        );
+        assert_eq!(
+            sandbox_policy_value(SandboxLevel::WorkspaceWrite, &[]),
+            serde_json::json!({ "type": "workspaceWrite", "networkAccess": true })
+        );
+        assert!(
+            sandbox_policy_value(SandboxLevel::ReadOnly, &roots)
+                .get("writableRoots")
+                .is_none()
+        );
     }
 }

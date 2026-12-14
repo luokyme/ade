@@ -1076,6 +1076,7 @@ struct TurnParams {
     model: Option<String>,
     effort: Option<&'static str>,
     service_tier: Option<String>,
+    writable_roots: Vec<String>,
 }
 
 impl TurnParams {
@@ -1098,7 +1099,7 @@ impl TurnParams {
         p.insert("approvalPolicy".into(), approval_policy(permission).into());
         p.insert(
             "sandboxPolicy".into(),
-            sandbox_policy_value(permission_sandbox(permission)),
+            sandbox_policy_value(permission_sandbox(permission), &self.writable_roots),
         );
         let approve_for_me = permission == PermissionMode::ApproveForMe;
         if approve_for_me || self.started_with_reviewer {
@@ -1184,6 +1185,12 @@ async fn run_session(session: Session) {
         }
         if request.ephemeral {
             p.insert("ephemeral".into(), Value::Bool(true));
+        }
+        if let Some(instructions) = &request.instructions {
+            p.insert(
+                "developerInstructions".into(),
+                Value::String(instructions.clone()),
+            );
         }
         p
     };
@@ -1301,6 +1308,7 @@ async fn run_session(session: Session) {
         model: request.model.clone(),
         effort: to_effort(request.reasoning),
         service_tier,
+        writable_roots: request.extra_dirs.clone(),
     };
 
     let mut assistant_message_id = new_message_id();

@@ -15,6 +15,7 @@
 
 | 记忆文件路径 | 涵盖范围 |
 | --- | --- |
+| [memory/bots.md](memory/bots.md) | Bot 体系的分期计划、实现现状与未完成事项 |
 | [memory/git-ui.md](memory/git-ui.md) | Git 面板的用户偏好与 Repositories 范围确认 |
 | [memory/local-deploy.md](memory/local-deploy.md) | 本机部署 Ade 的可行路径、资源加载限制与远端仓库现状 |
 | [memory/mobile-sync.md](memory/mobile-sync.md) | 手机端对话同步的功能范围、中继服务器环境与部署现状 |
@@ -36,7 +37,8 @@
 | [decisions/git-commit-messages.md](decisions/git-commit-messages.md) | COMMIT | Git 面板默认生成中文 Conventional Commits 提交消息 |
 | [decisions/git-panel.md](decisions/git-panel.md) | GITUI | Git 面板分区、历史记录、工作区与历史差异页 |
 | [decisions/build-features.md](decisions/build-features.md) | BUILD | 默认构建包含哪些功能：开发容器默认不编译 |
-| [decisions/mobile-sync.md](decisions/mobile-sync.md) | MOBILE | 手机端对话同步：PWA 客户端、公网中继不存储、仅 TLS 传输、按设备跨项目配对与手机打开项目 |
+| [decisions/mobile-sync.md](decisions/mobile-sync.md) | MOBILE | 手机端对话同步：原生 App（React Native + 自建热更新，Android）、公网中继与云端只存提醒和 bot 最后状态、仅 TLS 传输、按设备跨项目配对与手机打开项目 |
+| [decisions/bots.md](decisions/bots.md) | BOT | Bot 体系：一个总管 bot 加若干项目 bot 的分工、每个 bot 一个目录统一放在 `~/botws` 并以链接接入项目、电脑端独立 bot 面板 |
 | [decisions/chat-model-slots.md](decisions/chat-model-slots.md) | MODELSLOT | 对话输入框模型胶囊：取代模型芯片与弹出框收藏，胶囊内容、新增、排序与弹出框回写 |
 | [decisions/chat-agents.md](decisions/chat-agents.md) | AGENTS | 对话提供的智能体：隐藏 OpenCode 与 Antigravity、新增 MiniMax Code、智能体图标原厂配色 |
 | [decisions/t3-frontend.md](decisions/t3-frontend.md) | T3 | 已废止：T3 Code 前端对接（已移除，对话只保留 Ade 自己的“对话”功能） |

@@ -63,6 +63,10 @@
     "name": "提交回答",
     "description": "回答智能体的问题并进入下一个问题，最后一个问题时直接提交。"
   },
+  "agent_chat::ToggleBotPanel": {
+    "name": "切换 bot 面板",
+    "description": "切换 bot 面板的焦点。"
+  },
   "agent_chat::ToggleChatPanel": {
     "name": "切换对话面板",
     "description": "显示或隐藏对话面板。"

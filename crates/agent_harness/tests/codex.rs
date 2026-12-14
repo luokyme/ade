@@ -52,6 +52,8 @@ fn request(prompt: &str) -> RunRequest {
         chrome: false,
         drop_prompt: None,
         ephemeral: false,
+        instructions: None,
+        extra_dirs: Vec::new(),
     }
 }
 

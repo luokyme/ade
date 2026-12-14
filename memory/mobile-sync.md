@@ -1,6 +1,6 @@
 # 手机端对话同步
 
-架构选择见 [decisions/mobile-sync.md](../decisions/mobile-sync.md)（MOBILE-001～003）。
+架构选择见 [decisions/mobile-sync.md](../decisions/mobile-sync.md)（MOBILE 系列；手机端已改为原生 App，云端改为保存提醒和 bot 最后状态，见 MOBILE-005～007，下文部署现状仍是 PWA 和不存储的中继）。
 
 ## 功能范围（用户 2026-12-01 确认“做1-13”）
 

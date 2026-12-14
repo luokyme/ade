@@ -206,6 +206,15 @@ impl ClaudeHarness {
         if request.ephemeral {
             cmd.arg("--no-session-persistence");
         }
+        // The CLI keeps no system prompt in a saved session, so a resumed run needs it again.
+        if let Some(instructions) = &request.instructions {
+            cmd.arg("--append-system-prompt");
+            cmd.arg(instructions);
+        }
+        for directory in &request.extra_dirs {
+            cmd.arg("--add-dir");
+            cmd.arg(directory);
+        }
         let settings = flag_settings(request);
         if !settings.is_empty() {
             cmd.arg("--settings");
@@ -1880,6 +1889,8 @@ mod tests {
             chrome: false,
             drop_prompt: None,
             ephemeral: false,
+            instructions: None,
+            extra_dirs: Vec::new(),
         };
         assert!(flag_settings(&request).is_empty());
         request.auto_compact_tokens = Some(150_000);
@@ -1907,6 +1918,8 @@ mod tests {
             chrome: true,
             drop_prompt: None,
             ephemeral: false,
+            instructions: None,
+            extra_dirs: Vec::new(),
         };
         let harness = ClaudeHarness::new();
         let args = |request: &RunRequest| -> Vec<String> {
@@ -1927,6 +1940,43 @@ mod tests {
     }
 
     #[test]
+    fn instructions_and_extra_folders_reach_the_cli() {
+        let request = RunRequest {
+            prompt: "hi".into(),
+            model: None,
+            reasoning: None,
+            model_options: serde_json::Map::new(),
+            cwd: String::new(),
+            permission: PermissionMode::FullAccess,
+            resume: Some("session".into()),
+            fork: None,
+            fork_before: None,
+            attachments: Vec::new(),
+            skills: Vec::new(),
+            auto_compact_tokens: None,
+            chrome: false,
+            drop_prompt: None,
+            ephemeral: false,
+            instructions: Some("be brief".into()),
+            extra_dirs: vec!["/work/a".into(), "/work/b".into()],
+        };
+        let args: Vec<String> = ClaudeHarness::new()
+            .build_command(&PathBuf::from("claude"), &request, None)
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let after = |flag: &str| -> Vec<&str> {
+            args.windows(2)
+                .filter(|pair| pair[0] == flag)
+                .map(|pair| pair[1].as_str())
+                .collect()
+        };
+        assert_eq!(after("--append-system-prompt"), vec!["be brief"]);
+        assert_eq!(after("--add-dir"), vec!["/work/a", "/work/b"]);
+    }
+
+    #[test]
     fn ephemeral_runs_keep_no_saved_session() {
         let mut request = RunRequest {
             prompt: "hi".into(),
@@ -1944,6 +1994,8 @@ mod tests {
             chrome: false,
             drop_prompt: None,
             ephemeral: false,
+            instructions: None,
+            extra_dirs: Vec::new(),
         };
         let harness = ClaudeHarness::new();
         let persists = |request: &RunRequest| {

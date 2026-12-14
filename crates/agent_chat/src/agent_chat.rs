@@ -1,5 +1,7 @@
 mod agent_chat_settings;
 mod agent_panel;
+mod bot_panel;
+mod bots;
 mod chat_panel;
 mod chat_style;
 mod chat_view;
@@ -14,6 +16,7 @@ mod usage_rings;
 
 pub use agent_chat_settings::{AgentChatSettings, CommitMessageSettings};
 pub use agent_panel::AgentPanel;
+pub use bot_panel::BotPanel;
 pub use chat_panel::ChatPanel;
 pub use chat_view::ChatView;
 pub use commit_message::{
@@ -73,6 +76,8 @@ actions!(
         MoveChatToTab,
         /// Shows the pairing link for following and controlling agent chats from a phone.
         PairMobile,
+        /// Toggles focus on the bot panel.
+        ToggleBotPanel,
     ]
 );
 
@@ -137,6 +142,7 @@ pub fn init(shell_env_loaded: Option<futures::channel::oneshot::Receiver<()>>, c
         changes,
     });
     agent_panel::init(cx);
+    bot_panel::init(cx);
     chat_panel::init(cx);
     watch_enabled(cx);
 }

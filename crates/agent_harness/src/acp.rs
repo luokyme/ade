@@ -1069,7 +1069,17 @@ async fn run_session(session: Session) {
         shutdown_child(&mut child, kill_grace).await;
         return;
     }
-    let (blocks, attachment_problems) = prompt_blocks(&request.prompt, &request.attachments).await;
+    // ACP has no system prompt field, so a new chat carries the instructions in its first message.
+    let prompt = match &request.instructions {
+        Some(instructions) if request.resume.is_none() => {
+            format!(
+                "<instructions>\n{instructions}\n</instructions>\n\n{}",
+                request.prompt
+            )
+        }
+        _ => request.prompt.clone(),
+    };
+    let (blocks, attachment_problems) = prompt_blocks(&prompt, &request.attachments).await;
     for message in problems.into_iter().chain(attachment_problems) {
         if !send(&event_tx, AgentEvent::Error { message }).await {
             shutdown_child(&mut child, kill_grace).await;

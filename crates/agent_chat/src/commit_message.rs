@@ -139,6 +139,8 @@ async fn run_once(
         chrome: false,
         drop_prompt: None,
         ephemeral: true,
+        instructions: None,
+        extra_dirs: Vec::new(),
     };
     let (steering_tx, steering) = tokio::sync::mpsc::channel(1);
     let (permission_tx, permission_changes) = tokio::sync::watch::channel(permission);
