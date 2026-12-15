@@ -929,29 +929,33 @@ fn turn_request(client: &RpcClient, params: Value) -> Result<Reply, HarnessError
     Ok(client.request_now(method, params))
 }
 
+/// Where a fork stops so it leaves out the last of `prompts` and all that follows.
+///
+/// Only the message to leave out has to match. The earlier prompts cannot be lined up with
+/// the thread: commands like `/compact` reach the agent without a user message, and a chat
+/// that opened on a transcript carries prompts the agent never saw. The message has to open
+/// a turn, since a fork can only stop at a turn boundary, and no other turn may open with it.
 fn fork_turn<'a>(turns: &'a [Value], prompts: &[String]) -> Option<(usize, &'a str)> {
-    let mut prompts = prompts.iter().peekable();
+    let target = prompts.last()?;
+    let mut found = None;
     for (turn_index, turn) in turns.iter().enumerate() {
-        let messages = turn["items"]
+        let mut messages = turn["items"]
             .as_array()?
             .iter()
             .filter(|item| matches!(item_type(item), "userMessage" | "user_message"));
-        for (message_index, message) in messages.enumerate() {
-            let expected = prompts.next()?;
-            let text = normalize::user_message_text(message).unwrap_or_default();
-            if text != *expected && !(text.is_empty() && expected.trim().is_empty()) {
-                return None;
-            }
-            if prompts.peek().is_none() {
-                // A steered message can share a turn with an earlier prompt.
-                if message_index != 0 {
-                    return None;
-                }
-                return Some((turn_index, turn["id"].as_str()?));
-            }
+        let Some(first) = messages.next() else {
+            continue;
+        };
+        let text = normalize::user_message_text(first).unwrap_or_default();
+        if text != *target && !(text.is_empty() && target.trim().is_empty()) {
+            continue;
         }
+        if found.is_some() {
+            return None;
+        }
+        found = Some((turn_index, turn["id"].as_str()?));
     }
-    None
+    found
 }
 
 async fn fork_before_message(
@@ -2313,6 +2317,52 @@ use crate::shutdown_child;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn turn(id: &str, messages: &[&str]) -> Value {
+        json!({
+            "id": id,
+            "items": messages
+                .iter()
+                .map(|text| json!({"type": "userMessage", "content": [{"type": "text", "text": text}]}))
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    #[test]
+    fn a_fork_stops_at_the_turn_the_edited_message_opens() {
+        let turns = [
+            turn("first", &["earlier"]),
+            turn("second", &["selected"]),
+            turn("third", &["later"]),
+        ];
+        let prompts = ["earlier".to_string(), "selected".to_string()];
+        assert_eq!(fork_turn(&turns, &prompts), Some((1, "second")));
+    }
+
+    #[test]
+    fn a_fork_finds_the_edited_message_past_a_command_without_one() {
+        let turns = [
+            turn("first", &["earlier"]),
+            json!({"id": "compacted", "items": [{"type": "contextCompaction", "id": "c"}]}),
+            turn("third", &["selected"]),
+        ];
+        let prompts = ["earlier".to_string(), "/compact".to_string(), "selected".to_string()];
+        assert_eq!(fork_turn(&turns, &prompts), Some((2, "third")));
+    }
+
+    #[test]
+    fn a_fork_needs_the_edited_message_to_open_its_turn() {
+        let turns = [turn("first", &["earlier", "selected"]), turn("second", &["later"])];
+        let prompts = ["earlier".to_string(), "selected".to_string()];
+        assert_eq!(fork_turn(&turns, &prompts), None);
+    }
+
+    #[test]
+    fn a_fork_gives_up_when_two_turns_open_with_the_edited_message() {
+        let turns = [turn("first", &["selected"]), turn("second", &["selected"])];
+        let prompts = ["selected".to_string()];
+        assert_eq!(fork_turn(&turns, &prompts), None);
+    }
 
     #[test]
     fn chatgpt_app_bundles_are_searched_on_mac_and_linux() {
