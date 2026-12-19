@@ -597,12 +597,30 @@ impl ChatView {
     }
 
     fn pin_default_settings(&mut self, cx: &mut Context<Self>) {
-        let session = self.session.read(cx);
-        let Some(models) = self.store.read(cx).models_discovered(session.kind()) else {
+        let kind = self.session.read(cx).kind();
+        let Some(models) = self
+            .store
+            .read(cx)
+            .models_discovered(kind)
+            .map(<[_]>::to_vec)
+        else {
             return;
         };
-        if session.settings().model.is_some() {
-            if let Some(reasoning) = crate::session::reasoning_for_model(session.settings(), models)
+        let saved = self.session.read(cx).settings().model.clone();
+        if let Some(saved) = saved {
+            if crate::session::migrated_model(kind, &models, &saved).is_some() {
+                self.session.update(cx, |session, cx| {
+                    session.pin_settings(
+                        |settings| {
+                            crate::session::migrate_model_settings(kind, settings, &models);
+                        },
+                        cx,
+                    )
+                });
+                return;
+            }
+            if let Some(reasoning) =
+                crate::session::reasoning_for_model(self.session.read(cx).settings(), &models)
             {
                 self.session.update(cx, |session, cx| {
                     session.pin_settings(|settings| settings.reasoning = reasoning, cx)
@@ -610,7 +628,7 @@ impl ChatView {
             }
             return;
         }
-        let Some(model) = view::default_model(models).cloned() else {
+        let Some(model) = view::default_model(&models).cloned() else {
             return;
         };
         self.session.update(cx, |session, cx| {

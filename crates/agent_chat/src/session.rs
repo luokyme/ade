@@ -3373,6 +3373,37 @@ fn claim_update_attempt(path: &Path, kind: AgentKind) -> bool {
     true
 }
 
+/// The catalog model a saved model id now names, when the agent has renamed its model ids.
+pub(crate) fn migrated_model<'a>(
+    kind: AgentKind,
+    models: &'a [Model],
+    saved: &str,
+) -> Option<&'a Model> {
+    match kind {
+        AgentKind::MinimaxCode => agent_harness::minimax::migrated_model(models, saved),
+        _ => None,
+    }
+}
+
+/// Moves a chat's model onto the catalog's renamed id and keeps its effort within what the
+/// model offers.
+pub(crate) fn migrate_model_settings(
+    kind: AgentKind,
+    settings: &mut RunSettings,
+    models: &[Model],
+) -> bool {
+    let Some(saved) = settings.model.clone() else {
+        return false;
+    };
+    let Some(model) = migrated_model(kind, models, &saved).cloned() else {
+        return false;
+    };
+    settings.model = Some(model.id);
+    settings.reasoning =
+        agent_harness::view::clamp_reasoning(settings.reasoning, &model.reasoning_levels);
+    true
+}
+
 /// The effort to switch to when the model doesn't offer the chat's, so what's sent matches the picker.
 pub(crate) fn reasoning_for_model(
     settings: &RunSettings,
@@ -3697,7 +3728,7 @@ impl AgentStore {
                     // so the capsules only learn their names now.
                     for kind in AgentKind::ALL {
                         if this.catalogs.get(&kind).is_some_and(|catalog| catalog.loaded) {
-                            this.remember_slot_labels(kind, cx);
+                            this.reconcile_models(kind, cx);
                         }
                     }
                     if let Some(saved_messages) = saved_messages {
@@ -3801,32 +3832,50 @@ impl AgentStore {
         agent_harness::view::selected_catalog_model(self.models(kind), Some(id)).is_some()
     }
 
-    /// Saves the names the catalog gives the models capsules already hold, so they read
-    /// correctly before the next catalog load.
-    pub(crate) fn remember_slot_labels(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
+    /// Moves saved capsules and new-chat defaults onto renamed catalog model ids and saves
+    /// the names the catalog gives the capsules, so they stay matched before the next load.
+    pub(crate) fn reconcile_models(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
         let models = self.picker_models(kind, None);
-        let label_of = |slot: &ModelSlot| {
-            (slot.agent == kind)
-                .then(|| agent_harness::view::selected_catalog_model(&models, Some(&slot.model)))
-                .flatten()
-                .map(|model| model.label.clone())
-        };
-        let stale = self.list_prefs.model_slots.iter().any(|slot| {
-            label_of(slot).is_some_and(|label| slot.label.as_deref() != Some(label.as_str()))
-        });
-        if !stale {
-            return;
-        }
-        self.update_list_prefs(
-            |prefs| {
-                for slot in &mut prefs.model_slots {
-                    if let Some(label) = label_of(slot) {
-                        slot.label = Some(label);
-                    }
+        let catalog = self.models_discovered(kind).map(<[_]>::to_vec);
+        let mut slots = self.list_prefs.model_slots.clone();
+        let mut changed = false;
+        for slot in &mut slots {
+            if slot.agent != kind {
+                continue;
+            }
+            let mut described =
+                agent_harness::view::selected_catalog_model(&models, Some(&slot.model));
+            if described.is_none() {
+                let Some(migrated) = catalog
+                    .as_deref()
+                    .and_then(|models| migrated_model(kind, models, &slot.model))
+                else {
+                    continue;
+                };
+                slot.model = migrated.id.clone();
+                slot.reasoning = agent_harness::view::clamp_reasoning(
+                    slot.reasoning,
+                    &migrated.reasoning_levels,
+                );
+                changed = true;
+                described =
+                    agent_harness::view::selected_catalog_model(&models, Some(&slot.model));
+            }
+            if let Some(label) = described.map(|model| model.label.clone()) {
+                if slot.label.as_deref() != Some(label.as_str()) {
+                    slot.label = Some(label);
+                    changed = true;
                 }
-            },
-            cx,
-        );
+            }
+        }
+        if changed {
+            self.update_list_prefs(|prefs| prefs.model_slots = slots, cx);
+        }
+        if let Some(mut defaults) = self.defaults.get(&kind).cloned() {
+            if migrate_model_settings(kind, &mut defaults, catalog.as_deref().unwrap_or(&[])) {
+                self.remember_settings(kind, defaults, cx);
+            }
+        }
     }
 
     pub fn ensure_models(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
@@ -3868,7 +3917,7 @@ impl AgentStore {
                 catalog.attempted = true;
                 catalog.models = models;
                 catalog._task = None;
-                this.remember_slot_labels(kind, cx);
+                this.reconcile_models(kind, cx);
                 cx.notify();
             })
             .log_err();
@@ -7509,6 +7558,97 @@ done
         });
         assert_eq!(ids("gpt-6-astra", cx), ["gpt-6-astra", "gpt-6.1-sol"]);
         assert_eq!(ids("gpt-6.1-sol", cx), ["gpt-6.1-sol"]);
+    }
+
+    #[gpui::test]
+    async fn renamed_agent_models_migrate_saved_capsules_and_chats(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        let catalog = vec![Model {
+            id: "minimax/DeepSeek-Flash".into(),
+            label: "DeepSeek-Flash-1214".into(),
+            description: None,
+            reasoning_levels: vec![ReasoningLevel::Low, ReasoningLevel::High],
+            options: Vec::new(),
+        }];
+        store.update(cx, |store, _| {
+            store.set_models_for_test(AgentKind::MinimaxCode, catalog.clone())
+        });
+        let old_id = "m:minimax:DeepSeek-Flash:v:thinking";
+        let saved = ModelSlot {
+            agent: AgentKind::MinimaxCode,
+            model: old_id.into(),
+            reasoning: Some(ReasoningLevel::High),
+            fast: false,
+            label: Some("DeepSeek-Flash".into()),
+        };
+        store.update(cx, |store, cx| {
+            store.update_list_prefs(|prefs| prefs.model_slots = vec![saved], cx)
+        });
+        store.update(cx, |store, cx| {
+            store.remember_settings(
+                AgentKind::MinimaxCode,
+                RunSettings {
+                    model: Some(old_id.into()),
+                    reasoning: None,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        store.update(cx, |store, cx| store.reconcile_models(AgentKind::MinimaxCode, cx));
+        let defaults = store.read_with(cx, |store, _| store.defaults.get(&AgentKind::MinimaxCode).cloned());
+        assert_eq!(
+            defaults.and_then(|settings| settings.model),
+            Some("minimax/DeepSeek-Flash".into())
+        );
+        let slots = store.read_with(cx, |store, _| store.list_prefs().model_slots.clone());
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].model, "minimax/DeepSeek-Flash");
+        assert_eq!(slots[0].reasoning, Some(ReasoningLevel::High));
+        assert_eq!(slots[0].label.as_deref(), Some("DeepSeek-Flash-1214"));
+
+        let mut settings = RunSettings {
+            model: Some(old_id.into()),
+            reasoning: Some(ReasoningLevel::High),
+            ..Default::default()
+        };
+        assert!(migrate_model_settings(
+            AgentKind::MinimaxCode,
+            &mut settings,
+            &catalog
+        ));
+        assert_eq!(settings.model.as_deref(), Some("minimax/DeepSeek-Flash"));
+        assert_eq!(settings.reasoning, Some(ReasoningLevel::High));
+
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::MinimaxCode, directory.path().to_path_buf(), cx)
+        });
+        session.update(cx, |session, cx| {
+            session.pin_settings(|current| *current = settings.clone(), cx);
+        });
+        let current = cx.update(|cx| crate::model_picker::current_model_slot(session.read(cx), store.read(cx)));
+        assert_eq!(
+            current.as_ref().map(|slot| (slot.model.as_str(), slot.reasoning)),
+            Some(("minimax/DeepSeek-Flash", Some(ReasoningLevel::High)))
+        );
+        assert_eq!(current, slots.first().cloned());
+
+        session.update(cx, |session, cx| {
+            session.pin_settings(
+                |current| {
+                    current.model = Some("m:minimax:Unknown-Model:v:thinking".into());
+                    current.reasoning = Some(ReasoningLevel::Low);
+                },
+                cx,
+            );
+        });
+        let current = cx.update(|cx| crate::model_picker::current_model_slot(session.read(cx), store.read(cx)));
+        assert_eq!(
+            current.and_then(|slot| slot.reasoning),
+            Some(ReasoningLevel::Low),
+            "an undescribed model keeps the chat's reasoning level"
+        );
     }
 
     #[gpui::test]

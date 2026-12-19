@@ -446,9 +446,9 @@ pub(crate) fn current_model_slot(session: &AgentSession, store: &AgentStore) -> 
     let settings = session.settings();
     let models = store.picker_models(kind, settings.model.as_deref());
     let mut slot = Selection::resolve(&models, settings).slot(kind, settings)?;
-    if store.models_pending(kind) && !store.describes_model(kind, &slot.model) {
-        // Clamping against a model the catalog hasn't described yet would drop the reasoning
-        // level and fast mode the chat runs on, and the capsule holding them would stop matching.
+    if !store.describes_model(kind, &slot.model) {
+        // Clamping against a model the catalog hasn't described would drop the reasoning level
+        // and fast mode the chat runs on, and the capsule holding them would stop matching.
         slot.reasoning = settings.reasoning;
         slot.fast = view::fast_mode_on(&settings.options);
     }
@@ -485,6 +485,7 @@ pub(crate) fn apply_model_slot(
     let Some(model) = model_slot_target(slot, session.read(cx), store.read(cx)) else {
         return;
     };
+    let described = store.read(cx).describes_model(slot.agent, &slot.model);
     if let Some(previous) = session.read(cx).settings().model.clone() {
         store.update(cx, |store, _| {
             store.remember_unlisted_model(slot.agent, &previous)
@@ -498,13 +499,20 @@ pub(crate) fn apply_model_slot(
     session.update(cx, |session, cx| {
         session.update_settings(
             |settings| {
-                settings.reasoning = view::clamp_reasoning(slot.reasoning, &model.reasoning_levels);
-                settings.options =
-                    view::offered_options(&model, std::mem::take(&mut settings.options));
-                if let Some((id, choice)) = fast {
-                    settings
-                        .options
-                        .insert(id, serde_json::Value::String(choice));
+                if described {
+                    settings.reasoning =
+                        view::clamp_reasoning(slot.reasoning, &model.reasoning_levels);
+                    settings.options =
+                        view::offered_options(&model, std::mem::take(&mut settings.options));
+                    if let Some((id, choice)) = fast {
+                        settings
+                            .options
+                            .insert(id, serde_json::Value::String(choice));
+                    }
+                } else {
+                    // An undescribed model has no levels to clamp against; switching to it
+                    // keeps the capsule's own reasoning level and options.
+                    settings.reasoning = slot.reasoning;
                 }
                 settings.model = Some(slot.model.clone());
             },
@@ -1848,7 +1856,7 @@ mod tests {
             )
         });
         store.update(cx, |store, cx| {
-            store.remember_slot_labels(AgentKind::Claude, cx)
+            store.reconcile_models(AgentKind::Claude, cx)
         });
         let labels = store.read_with(cx, |store, _| {
             store

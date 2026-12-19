@@ -44,6 +44,35 @@ fn lists_model(model: &str) -> bool {
         .is_none_or(|(_, variant)| variant == "thinking")
 }
 
+/// Resolves an older saved id like `m:minimax:MiniMax-M4:v:thinking` to the catalog's newer
+/// `<provider>/<name>` id (or `<provider>/<name>#thinking`), so saved capsules and chats
+/// survive MiniMax Code changing the shape of its model ids.
+pub fn migrated_model<'a>(models: &'a [crate::Model], saved: &str) -> Option<&'a crate::Model> {
+    let routed = saved.strip_prefix("m:")?.split_once(':')?.1;
+    let (name, variant) = routed
+        .rsplit_once(":v:")
+        .map_or((routed, None), |(name, variant)| (name, Some(variant)));
+    let mut named = Vec::new();
+    let mut exact = None;
+    for model in models {
+        let candidate = model
+            .id
+            .rsplit_once('/')
+            .map_or(model.id.as_str(), |(_, name)| name);
+        let (candidate_name, candidate_variant) = candidate
+            .split_once('#')
+            .map_or((candidate, None), |(name, variant)| (name, Some(variant)));
+        if candidate_name != name {
+            continue;
+        }
+        if candidate_variant == variant {
+            exact = Some(model);
+        }
+        named.push(model);
+    }
+    exact.or_else(|| (named.len() == 1).then(|| named[0]))
+}
+
 fn install_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(home) = crate::executable::home_dir() {
@@ -66,5 +95,42 @@ mod tests {
         assert!(super::lists_model("m:minimax:MiniMax-M4:v:thinking"));
         assert!(!super::lists_model("m:minimax:MiniMax-M4:v:"));
         assert!(super::lists_model("custom-model"));
+    }
+
+    #[test]
+    fn renamed_model_ids_resolve_to_catalog_ids() {
+        let variants = |ids: &[&str]| -> Vec<crate::Model> {
+            ids.iter()
+                .map(|id| crate::Model {
+                    id: (*id).to_owned(),
+                    label: (*id).to_owned(),
+                    description: None,
+                    reasoning_levels: Vec::new(),
+                    options: Vec::new(),
+                })
+                .collect()
+        };
+        let models = variants(&[
+            "minimax/MiniMax-M4",
+            "minimax/DeepSeek-Flash",
+            "minimax/MiniMax-M3#none-thinking",
+            "minimax/MiniMax-M3#thinking",
+        ]);
+        let migrated = |saved: &str| super::migrated_model(&models, saved).map(|model| model.id.as_str());
+        assert_eq!(
+            migrated("m:minimax:DeepSeek-Flash:v:thinking"),
+            Some("minimax/DeepSeek-Flash")
+        );
+        assert_eq!(
+            migrated("m:minimax:MiniMax-M4:v:thinking"),
+            Some("minimax/MiniMax-M4")
+        );
+        assert_eq!(
+            migrated("m:minimax:MiniMax-M3:v:thinking"),
+            Some("minimax/MiniMax-M3#thinking")
+        );
+        assert_eq!(migrated("m:minimax:MiniMax-M3:v:"), None);
+        assert_eq!(migrated("m:minimax:MiniMax-M5:v:thinking"), None);
+        assert_eq!(migrated("minimax/DeepSeek-Flash"), None);
     }
 }

@@ -1409,7 +1409,6 @@ struct GitPanelContextMenu {
 pub struct GitPanel {
     repositories_collapsed: bool,
     repositories_focus_handle: FocusHandle,
-    repositories_scroll_handle: UniformListScrollHandle,
     pub(crate) active_repository: Option<Entity<Repository>>,
     pub(crate) commit_editor: Entity<Editor>,
     /// Whether the commit editor should fill the vertical height of the panel.
@@ -1758,7 +1757,6 @@ impl GitPanel {
             let mut this = Self {
                 repositories_collapsed: false,
                 repositories_focus_handle: cx.focus_handle(),
-                repositories_scroll_handle: UniformListScrollHandle::new(),
                 active_repository,
                 commit_editor,
                 commit_editor_expanded: false,
@@ -6392,20 +6390,11 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let repositories = self.repositories(cx);
-        let Some(index) = repositories
-            .iter()
-            .position(|candidate| candidate == &repository)
-        else {
-            return false;
-        };
         if self.active_repository.as_ref() != Some(&repository) {
             repository.update(cx, |repository, cx| repository.set_as_active_repository(cx));
             self.schedule_update(window, cx);
             self.update_visible_entries(window, cx);
         }
-        self.repositories_scroll_handle
-            .scroll_to_item(index, ScrollStrategy::Center);
         cx.notify();
         true
     }
@@ -6447,7 +6436,7 @@ impl GitPanel {
             )
     }
 
-    fn render_repositories(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_repositories(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let repositories = self.repository_entries(cx);
         if repositories.is_empty() {
             return None;
@@ -6506,20 +6495,11 @@ impl GitPanel {
                                 this.focus_handle.focus(window, cx);
                             }))
                             .child(
-                                uniform_list(
-                                    "repositories",
-                                    count,
-                                    cx.processor(move |this, range: Range<usize>, window, cx| {
-                                        range
-                                            .filter_map(|index| repositories.get(index))
-                                            .map(|repository| {
-                                                this.render_repository(repository, window, cx)
-                                            })
-                                            .collect()
-                                    }),
-                                )
-                                .h(self.list_item_height() * count.min(8) as f32)
-                                .track_scroll(&self.repositories_scroll_handle),
+                                v_flex()
+                                    .w_full()
+                                    .children(repositories.iter().map(|repository| {
+                                        self.render_repository(repository, window, cx)
+                                    })),
                             ),
                     )
                 })
@@ -10255,7 +10235,7 @@ impl Render for GitPanel {
                                     this.child(self.render_pending_amend(cx))
                                 })
                         } else {
-                            this.children(self.render_repositories(cx))
+                            this.children(self.render_repositories(window, cx))
                                 .child(self.render_sections(
                                     has_write_access,
                                     has_entries,
