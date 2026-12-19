@@ -1195,6 +1195,7 @@ mod remote_button {
             RemoteOperationKind::Fetch => t!("Fetch in Progress…"),
             RemoteOperationKind::Pull => t!("Pull in Progress…"),
             RemoteOperationKind::Push => t!("Push in Progress…"),
+            RemoteOperationKind::Sync => t!("Sync in Progress…"),
         }
     }
 

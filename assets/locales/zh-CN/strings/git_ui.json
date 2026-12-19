@@ -300,6 +300,8 @@
   "Switch Active Repository": "切换活动仓库",
   "Switch Branch": "切换分支",
   "Switch or type to create a branch…": "切换分支，或输入名称以创建分支…",
+  "Sync in Progress…": "正在同步…",
+  "Synchronize with {remote}": "与 {remote} 同步",
   "Synchronized with remotes": "已与远程仓库同步",
   "Synchronized with {remote}": "已与 {remote} 同步",
   "There are still conflicts. You must stage these before committing": "仍有冲突。提交前必须先暂存这些文件",

@@ -41,6 +41,7 @@
 | [decisions/bots.md](decisions/bots.md) | BOT | Bot 体系：一个总管 bot 加若干项目 bot 的分工、每个 bot 一个目录统一放在 `~/botws` 并以链接接入项目、电脑端独立 bot 面板 |
 | [decisions/chat-model-slots.md](decisions/chat-model-slots.md) | MODELSLOT | 对话输入框模型胶囊：取代模型芯片与弹出框收藏，胶囊内容、新增、排序与弹出框回写 |
 | [decisions/chat-agents.md](decisions/chat-agents.md) | AGENTS | 对话提供的智能体：隐藏 OpenCode 与 Antigravity、新增 MiniMax Code、智能体图标原厂配色 |
+| [decisions/chat-layout.md](decisions/chat-layout.md) | CHATLAYOUT | 对话窗口只在编辑区标签页中显示，不提供侧边栏对话面板；侧边栏保留对话列表与 bot 面板 |
 | [decisions/t3-frontend.md](decisions/t3-frontend.md) | T3 | 已废止：T3 Code 前端对接（已移除，对话只保留 Ade 自己的“对话”功能） |
 
 # Rust coding guidelines

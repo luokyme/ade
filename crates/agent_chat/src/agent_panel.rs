@@ -165,13 +165,10 @@ pub(crate) fn chat_view_for(
     session: &Entity<AgentSession>,
     cx: &App,
 ) -> Option<Entity<ChatView>> {
-    workspace
-        .items_of_type::<ChatView>(cx)
-        .find(|view| {
-            let view = view.read(cx);
-            view.session() == session && !view.is_subagent()
-        })
-        .or_else(|| crate::chat_panel::docked_chat_for(workspace, session, cx))
+    workspace.items_of_type::<ChatView>(cx).find(|view| {
+        let view = view.read(cx);
+        view.session() == session && !view.is_subagent()
+    })
 }
 
 pub(crate) fn open_chat(
@@ -196,16 +193,8 @@ fn open_chat_in(
     let kind = session.read(cx).kind();
     let store = store_for(workspace, cx);
     store.update(cx, |store, cx| store.update_agent_if_due(kind, cx));
-    if split.is_none() && crate::chat_panel::should_open_in_panel(workspace, cx) {
-        crate::chat_panel::show_chat_in_panel(workspace, session, store, window, cx);
-        return;
-    }
     if let Some(view) = chat_view_for(workspace, &session, cx) {
-        if view.read(cx).is_docked() {
-            crate::chat_panel::reveal_chat(workspace, &view, window, cx);
-        } else {
-            workspace.activate_item(&view, true, true, window, cx);
-        }
+        workspace.activate_item(&view, true, true, window, cx);
         return;
     }
     let project = workspace.project().clone();
@@ -794,8 +783,7 @@ impl AgentPanel {
         let workspace = workspace.read(cx);
         let view = workspace
             .active_item(cx)
-            .and_then(|item| item.downcast::<ChatView>())
-            .or_else(|| crate::chat_panel::visible_chat(workspace, cx))?;
+            .and_then(|item| item.downcast::<ChatView>())?;
         let id = view.read(cx).session().read(cx).metadata().id.clone();
         Some(id)
     }

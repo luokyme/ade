@@ -579,6 +579,7 @@ pub(crate) enum RemoteOperationKind {
     Fetch,
     Pull,
     Push,
+    Sync,
 }
 
 pub fn register(workspace: &mut Workspace) {
@@ -4806,6 +4807,155 @@ impl GitPanel {
         .detach_and_log_err(cx);
     }
 
+    pub(crate) fn sync(
+        &mut self,
+        repository: Entity<Repository>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_push_and_pull(cx) || !self.has_write_access(cx) {
+            return;
+        }
+
+        let Some(branch) = repository.read(cx).branch.clone() else {
+            return;
+        };
+        let Some(upstream) = branch.upstream.as_ref() else {
+            return;
+        };
+        let Some(remote_name) = upstream.remote_name().map(ToOwned::to_owned) else {
+            return;
+        };
+        let Some(remote_branch_name) = upstream.branch_name().map(ToOwned::to_owned) else {
+            return;
+        };
+        let remote = Remote {
+            name: remote_name.clone().into(),
+        };
+
+        if !self.start_remote_operation(RemoteOperationKind::Sync, cx) {
+            return;
+        }
+
+        let fetch_askpass = self.askpass_delegate(format!("git fetch {remote_name}"), window, cx);
+
+        cx.spawn_in(window, async move |this, cx| {
+            let _clear_pending_remote_operation = cx.on_drop(&this, |this, cx| {
+                this.clear_remote_operation(cx);
+            });
+
+            // Fetch first so the pull/push decision is based on the latest tracking state.
+            let fetch = repository.update(cx, |repo, cx| {
+                repo.fetch(FetchOptions::Remote(remote.clone()), fetch_askpass, cx)
+            });
+            let fetch_output = match fetch.await? {
+                Ok(output) => output,
+                Err(error) => {
+                    log::error!("Error while syncing (fetch): {:?}", error);
+                    this.update(cx, |this, cx| this.show_error_toast("sync", error, cx))
+                        .log_err();
+                    return anyhow::Ok(());
+                }
+            };
+
+            let tracking = repository.read_with(cx, |repo, _| {
+                repo.branch
+                    .as_ref()
+                    .and_then(|branch| branch.upstream.as_ref())
+                    .and_then(|upstream| upstream.tracking.status())
+            });
+            let Some(tracking) = tracking else {
+                return anyhow::Ok(());
+            };
+
+            if tracking.behind == 0 && tracking.ahead == 0 {
+                this.update(cx, |this, cx| {
+                    this.show_remote_output(
+                        RemoteAction::Fetch(Some(remote.clone())),
+                        fetch_output,
+                        cx,
+                    );
+                })
+                .log_err();
+                return anyhow::Ok(());
+            }
+
+            let mut pull_output = None;
+            if tracking.behind > 0 {
+                let askpass_message = format!("git pull {remote_name} {remote_branch_name}");
+                let pull_askpass = this.update_in(cx, |this, window, cx| {
+                    this.askpass_delegate(askpass_message, window, cx)
+                })?;
+                let pull = repository.update(cx, |repo, cx| {
+                    repo.pull(
+                        Some(remote_branch_name.clone().into()),
+                        remote_name.clone().into(),
+                        false,
+                        pull_askpass,
+                        cx,
+                    )
+                });
+                match pull.await? {
+                    Ok(output) => pull_output = Some(output),
+                    Err(error) => {
+                        log::error!("Error while syncing (pull): {:?}", error);
+                        this.update(cx, |this, cx| this.show_error_toast("sync", error, cx))
+                            .log_err();
+                        return anyhow::Ok(());
+                    }
+                }
+                repository.update(cx, |repo, cx| repo.rescan(cx));
+            }
+
+            let pulled_merge = pull_output
+                .as_ref()
+                .is_some_and(|output| output.stdout.starts_with("Merge"));
+            if tracking.ahead > 0 || pulled_merge {
+                let branch_name = branch.name().to_owned();
+                let askpass_message =
+                    format!("git push {remote_name} {branch_name}:{remote_branch_name}");
+                let push_askpass = this.update_in(cx, |this, window, cx| {
+                    this.askpass_delegate(askpass_message, window, cx)
+                })?;
+                let push = repository.update(cx, |repo, cx| {
+                    repo.push(
+                        branch_name.clone().into(),
+                        remote_branch_name.clone().into(),
+                        remote_name.clone().into(),
+                        None,
+                        push_askpass,
+                        cx,
+                    )
+                });
+                match push.await? {
+                    Ok(output) => {
+                        this.update(cx, |this, cx| {
+                            this.show_remote_output(
+                                RemoteAction::Push(branch_name.into(), remote.clone()),
+                                output,
+                                cx,
+                            );
+                        })
+                        .log_err();
+                    }
+                    Err(error) => {
+                        log::error!("Error while syncing (push): {:?}", error);
+                        this.update(cx, |this, cx| this.show_error_toast("sync", error, cx))
+                            .log_err();
+                    }
+                }
+            } else if let Some(output) = pull_output {
+                this.update(cx, |this, cx| {
+                    this.show_remote_output(RemoteAction::Pull(remote.clone()), output, cx);
+                })
+                .log_err();
+            }
+
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
     /// Updates git's configuration, adding the directory of the current
     /// worktree to the `safe.directory` config, ensuring that, even if the user
     /// that's running the application is not the owner of `.git/`, it can still
@@ -6532,11 +6682,14 @@ impl GitPanel {
                     .map(|commit| commit.sha.chars().take(8).collect())
             })
             .unwrap_or_else(|| t!("(no branch)").to_string());
-        let tracking = repo
+        let upstream = repo
             .branch
             .as_ref()
-            .and_then(|branch| branch.upstream.as_ref())
-            .and_then(|upstream| upstream.tracking.status());
+            .and_then(|branch| branch.upstream.as_ref());
+        let tracking = upstream.and_then(|upstream| upstream.tracking.status());
+        let upstream_remote_name = upstream
+            .and_then(|upstream| upstream.remote_name())
+            .map(ToOwned::to_owned);
         let icon = if entry.is_submodule {
             IconName::FolderInclude
         } else if repo.is_linked_worktree() {
@@ -6608,10 +6761,43 @@ impl GitPanel {
             )
             .when_some(tracking, |this, tracking| {
                 this.when(tracking.ahead > 0 || tracking.behind > 0, |this| {
+                    let sync_repository = repository.clone();
+                    let sync_label = format!("↓{} ↑{}", tracking.behind, tracking.ahead);
                     this.child(
-                        Label::new(format!("↓{} ↑{}", tracking.behind, tracking.ahead))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
+                        h_flex()
+                            .id(("repository-sync", id))
+                            .debug_selector(move || format!("repository-sync-{id}"))
+                            .px_0p5()
+                            .rounded_sm()
+                            .when_some(upstream_remote_name, |this, remote_name| {
+                                this.tooltip(Tooltip::text(t!(
+                                    "Synchronize with {remote}",
+                                    remote = remote_name
+                                )))
+                            })
+                            .when(can_remote, |this| {
+                                let sync_repository = sync_repository.clone();
+                                this.cursor_pointer()
+                                    .hover(|style| {
+                                        style.bg(cx.theme().colors().ghost_element_hover)
+                                    })
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            this.select_repository(
+                                                sync_repository.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                            this.sync(sync_repository.clone(), window, cx);
+                                        },
+                                    ))
+                            })
+                            .child(
+                                Label::new(sync_label)
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
                     )
                 })
             })
@@ -6707,6 +6893,8 @@ impl GitPanel {
                                                                     .pull(false, false, window, cx),
                                                                 RemoteOperationKind::Push => panel
                                                                     .push(false, false, window, cx),
+                                                                RemoteOperationKind::Sync => panel
+                                                                    .sync(repository.clone(), window, cx),
                                                             }
                                                         })
                                                         .log_err();
@@ -13881,6 +14069,10 @@ mod tests {
             panel.clear_remote_operation(cx);
             assert!(panel.pending_remote_operation.is_none());
             assert!(panel.start_remote_operation(RemoteOperationKind::Pull, cx));
+
+            panel.clear_remote_operation(cx);
+            assert!(panel.start_remote_operation(RemoteOperationKind::Sync, cx));
+            assert!(!panel.start_remote_operation(RemoteOperationKind::Fetch, cx));
         });
     }
 

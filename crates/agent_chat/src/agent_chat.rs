@@ -2,7 +2,6 @@ mod agent_chat_settings;
 mod agent_panel;
 mod bot_panel;
 mod bots;
-mod chat_panel;
 mod chat_style;
 mod chat_view;
 mod commit_message;
@@ -17,7 +16,6 @@ mod usage_rings;
 pub use agent_chat_settings::{AgentChatSettings, CommitMessageSettings};
 pub use agent_panel::AgentPanel;
 pub use bot_panel::BotPanel;
-pub use chat_panel::ChatPanel;
 pub use chat_view::ChatView;
 pub use commit_message::{
     commit_message_agent_label, commit_message_menu, generate_commit_message,
@@ -68,12 +66,6 @@ actions!(
         ToggleDictation,
         /// Renames the chat from its tab.
         RenameChat,
-        /// Shows or hides the chat panel.
-        ToggleChatPanel,
-        /// Moves the chat out of its tab and into the chat panel.
-        MoveChatToPanel,
-        /// Moves a chat from the chat panel back into a tab.
-        MoveChatToTab,
         /// Shows the pairing link for following and controlling agent chats from a phone.
         PairMobile,
         /// Toggles focus on the bot panel.
@@ -143,7 +135,6 @@ pub fn init(shell_env_loaded: Option<futures::channel::oneshot::Receiver<()>>, c
     });
     agent_panel::init(cx);
     bot_panel::init(cx);
-    chat_panel::init(cx);
     watch_enabled(cx);
 }
 
@@ -247,11 +238,7 @@ fn close_agent_chats(cx: &mut App) {
                             workspace.hide_modal(window, cx);
                         }
                         workspace.close_panel::<AgentPanel>(window, cx);
-                        let mut panes = workspace.panes().to_vec();
-                        if let Some(panel) = workspace.panel::<ChatPanel>(cx) {
-                            panes.push(panel.read(cx).pane().clone());
-                        }
-                        for pane in panes {
+                        for pane in workspace.panes().to_vec() {
                             pane.update(cx, |pane, cx| {
                                 let chats: collections::HashSet<EntityId> = pane
                                     .items_of_type::<ChatView>()

@@ -17,8 +17,7 @@ mod todo_panel;
 pub(crate) use attachments::stage_image_bytes;
 
 use crate::{
-    AgentChatSettings, MoveChatToPanel, MoveChatToTab, RenameChat, Send, SendAlternate, Stop,
-    SubmitAnswer,
+    AgentChatSettings, RenameChat, Send, SendAlternate, Stop, SubmitAnswer,
     chat_style::{
         Chip, accent, flavour_seed, flavour_word, format_elapsed, gradient_spinner, hairline, ink,
         mix, page, text_faint, ui, wash, working_animation,
@@ -148,7 +147,6 @@ pub struct ChatView {
     session: Entity<AgentSession>,
     subagent: Option<SubagentRef>,
     host: Option<WeakEntity<ChatView>>,
-    docked: bool,
     side_pane: Option<side_pane::SidePane>,
     side_pane_openings: usize,
     _side_pane_load: Task<()>,
@@ -346,7 +344,6 @@ impl ChatView {
             session,
             subagent,
             host: None,
-            docked: false,
             side_pane: None,
             side_pane_openings: 0,
             _side_pane_load: Task::ready(()),
@@ -649,64 +646,6 @@ impl ChatView {
 
     pub fn is_subagent(&self) -> bool {
         self.subagent.is_some()
-    }
-
-    pub(crate) fn is_docked(&self) -> bool {
-        self.docked
-    }
-
-    pub(crate) fn set_docked(&mut self, docked: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.docked = docked;
-        if docked {
-            self.close_side_pane(window, cx);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn move_to_panel(
-        &mut self,
-        _: &MoveChatToPanel,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.subagent.is_some() || self.docked {
-            cx.propagate();
-            return;
-        }
-        let Some(view) = self.this.upgrade() else {
-            return;
-        };
-        let workspace = self.workspace.clone();
-        window.defer(cx, move |window, cx| {
-            workspace
-                .update(cx, |workspace, cx| {
-                    crate::chat_panel::move_chat_to_panel(workspace, view, window, cx)
-                })
-                .log_err();
-        });
-    }
-
-    pub(crate) fn move_to_tab(
-        &mut self,
-        _: &MoveChatToTab,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.docked {
-            cx.propagate();
-            return;
-        }
-        let Some(view) = self.this.upgrade() else {
-            return;
-        };
-        let workspace = self.workspace.clone();
-        window.defer(cx, move |window, cx| {
-            workspace
-                .update(cx, |workspace, cx| {
-                    crate::chat_panel::move_chat_to_tab(workspace, view, window, cx)
-                })
-                .log_err();
-        });
     }
 
     fn entries<'a>(&self, cx: &'a App) -> &'a [Entry] {
@@ -1676,7 +1615,7 @@ impl ChatView {
             .pt(px(top_pad))
             .pb(px(bottom_pad))
             .child(content);
-        column(row_element, self.gutter()).into_any_element()
+        column(row_element, SIDE_GUTTER).into_any_element()
     }
 
     fn hover_strip(
@@ -3030,16 +2969,12 @@ impl ChatView {
                     )
                     .child(self.render_pill(COMPOSER_RADIUS, window, cx))
                     .child(
-                        h_flex()
-                            .h(px(24.))
-                            .px(px(10.))
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .children(self.render_agent_update(cx)),
-                            )
-                            .children(self.render_move_to_panel(cx)),
+                        h_flex().h(px(24.)).px(px(10.)).child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .children(self.render_agent_update(cx)),
+                        ),
                     ),
             )
             .into_any_element()
@@ -3953,10 +3888,6 @@ impl ChatView {
         context
     }
 
-    fn gutter(&self) -> f32 {
-        if self.docked { SPACE_LG } else { SIDE_GUTTER }
-    }
-
     fn first_row_inset(&self) -> f32 {
         if self.subagent.is_some() {
             SPACE_LG
@@ -4105,8 +4036,6 @@ impl Render for ChatView {
             .on_action(cx.listener(Self::dismiss_commands))
             .on_action(cx.listener(Self::toggle_dictation))
             .on_action(cx.listener(Self::rename_chat))
-            .on_action(cx.listener(Self::move_to_panel))
-            .on_action(cx.listener(Self::move_to_tab))
             .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, cx| {
                 this.dictation_key_up(event, cx)
             }));
@@ -4204,22 +4133,8 @@ impl Item for ChatView {
             .when(!params.selected, |this| {
                 this.track_focus(&Focusable::focus_handle(self, cx))
             })
-            .on_action({
-                let this = this.clone();
-                move |action: &RenameChat, window, cx| {
-                    this.update(cx, |this, cx| this.rename_chat(action, window, cx))
-                        .ok();
-                }
-            })
-            .on_action({
-                let this = this.clone();
-                move |action: &MoveChatToPanel, window, cx| {
-                    this.update(cx, |this, cx| this.move_to_panel(action, window, cx))
-                        .ok();
-                }
-            })
-            .on_action(move |action: &MoveChatToTab, window, cx| {
-                this.update(cx, |this, cx| this.move_to_tab(action, window, cx))
+            .on_action(move |action: &RenameChat, window, cx| {
+                this.update(cx, |this, cx| this.rename_chat(action, window, cx))
                     .ok();
             })
             .child(
@@ -4296,12 +4211,7 @@ impl Item for ChatView {
         if self.subagent.is_some() {
             return Vec::new();
         }
-        let move_action: (SharedString, Box<dyn gpui::Action>) = if self.docked {
-            (t!("Open in Tab"), Box::new(MoveChatToTab))
-        } else {
-            (t!("Move to Side Panel"), Box::new(MoveChatToPanel))
-        };
-        vec![(t!("Rename"), Box::new(RenameChat)), move_action]
+        vec![(t!("Rename"), Box::new(RenameChat))]
     }
 
     fn tab_icon(&self, _: &Window, cx: &App) -> Option<Icon> {
