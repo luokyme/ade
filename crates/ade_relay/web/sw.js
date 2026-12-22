@@ -1,5 +1,5 @@
 // Keeps the app shell available offline and shows push notifications from Ade.
-const CACHE = "ade-shell-v2";
+const CACHE = "ade-shell-v3";
 const SHELL = ["/", "/app.js", "/markdown.js", "/app.css", "/manifest.webmanifest", "/icon-192.png"];
 
 self.addEventListener("install", (event) => {
@@ -8,10 +8,23 @@ self.addEventListener("install", (event) => {
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches
-      .keys()
-      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key))))
-      .then(() => self.clients.claim()),
+    caches.keys().then((keys) => {
+      const upgraded = keys.some((key) => key !== CACHE);
+      return Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key)))
+        .then(() => self.clients.claim())
+        .then(() => {
+          if (!upgraded) return undefined;
+          // Reload open pages once so they pick up the new shell immediately.
+          return self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) =>
+            Promise.all(
+              clients.map((client) => {
+                if (typeof client.navigate !== "function") return undefined;
+                return client.navigate(client.url).catch(() => undefined);
+              }),
+            ),
+          );
+        });
+    }),
   );
 });
 
@@ -22,13 +35,13 @@ self.addEventListener("fetch", (event) => {
     return;
   }
   event.respondWith(
-    fetch(event.request)
+    fetch(event.request, { cache: "no-store" })
       .then((response) => {
         const copy = response.clone();
         caches.open(CACHE).then((cache) => cache.put(event.request, copy));
         return response;
       })
-      .catch(() => caches.match(event.request)),
+      .catch(() => caches.match(event.request, { ignoreSearch: true })),
   );
 });
 

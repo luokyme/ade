@@ -46,13 +46,14 @@ fn translated_detail(detail: &str) -> i18n::SharedString {
     i18n::lookup(detail).unwrap_or_else(|| detail.to_owned().into())
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TurnSettings {
     pub model: Option<String>,
     pub reasoning: Option<ReasoningLevel>,
     pub model_options: serde_json::Map<String, serde_json::Value>,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SteerMessage {
     pub prompt: String,
     pub message_id: Option<String>,
@@ -198,6 +199,7 @@ pub use catalog_failure::{CatalogFailure, CatalogFailureCode};
 pub mod claude;
 pub mod codex;
 pub(crate) mod executable;
+pub mod host;
 pub(crate) mod jsonrpc;
 pub mod minimax;
 mod model_context;
@@ -393,6 +395,16 @@ pub use acp::{AcpAgent, AcpHarness};
 pub use claude::ClaudeHarness;
 pub use codex::CodexHarness;
 pub use opencode::OpencodeHarness;
+
+pub fn harness_for(id: HarnessId) -> std::sync::Arc<dyn Harness> {
+    match id {
+        HarnessId::ClaudeCode => std::sync::Arc::new(ClaudeHarness::new()),
+        HarnessId::Codex => std::sync::Arc::new(CodexHarness::new()),
+        HarnessId::Opencode => std::sync::Arc::new(OpencodeHarness::new()),
+        HarnessId::Antigravity => std::sync::Arc::new(AcpHarness::new(&antigravity::ANTIGRAVITY)),
+        HarnessId::MinimaxCode => std::sync::Arc::new(AcpHarness::new(&minimax::MINIMAX_CODE)),
+    }
+}
 
 #[cfg_attr(not(unix), allow(unused_variables))]
 pub(crate) async fn shutdown_child(child: &mut process::Child, kill_grace: std::time::Duration) {

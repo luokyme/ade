@@ -402,6 +402,11 @@ struct PushParams {
 }
 
 #[derive(Deserialize)]
+struct SpeechParams {
+    text: String,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EndpointParams {
     endpoint: String,
@@ -418,6 +423,107 @@ fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T> {
 
 fn ok() -> Result<Value> {
     Ok(json!({}))
+}
+
+fn synthesize_speech(text: &str) -> Result<Value> {
+    if text.chars().count() > 600 {
+        bail!("the text is too long to speak");
+    }
+    let mut last_error = None;
+    for program in ["espeak-ng", "espeak"] {
+        match run_speech_program(program, text) {
+            Ok(wav) => {
+                let (mime, audio) = match compress_to_mp3(&wav) {
+                    Ok(mp3) => ("audio/mpeg", mp3),
+                    Err(error) => {
+                        log::warn!("couldn't compress speech audio, sending WAV: {error:#}");
+                        ("audio/wav", wav)
+                    }
+                };
+                return Ok(json!({
+                    "type": mime,
+                    "data": BASE64.encode(audio),
+                }));
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow!("no local speech synthesizer is available")))
+}
+
+fn run_speech_program(program: &str, text: &str) -> Result<Vec<u8>> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(program)
+        .args(["--stdin", "-v", "cmn", "-s", "185", "--stdout", "-b", "1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("couldn't start {program}"))?;
+    {
+        let mut stdin = child
+            .stdin
+            .take()
+            .context("couldn't write to the speech synthesizer")?;
+        stdin
+            .write_all(text.as_bytes())
+            .context("couldn't send text to the speech synthesizer")?;
+    }
+    let output = child
+        .wait_with_output()
+        .context("the speech synthesizer didn't finish")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("{program} failed: {}", stderr.trim());
+    }
+    if output.stdout.is_empty() {
+        bail!("{program} produced no audio");
+    }
+    Ok(output.stdout)
+}
+
+fn compress_to_mp3(wav: &[u8]) -> Result<Vec<u8>> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-f",
+            "mp3",
+            "-b:a",
+            "32k",
+            "-ac",
+            "1",
+            "-ar",
+            "22050",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("couldn't start ffmpeg")?;
+    let mut stdin = child.stdin.take().context("couldn't write to ffmpeg")?;
+    let audio = wav.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&audio));
+    let output = child.wait_with_output().context("ffmpeg didn't finish")?;
+    let write_error = writer.join().ok().and_then(|result| result.err());
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("ffmpeg failed: {}", stderr.trim());
+    }
+    if let Some(error) = write_error {
+        return Err(error).context("couldn't send WAV audio to ffmpeg");
+    }
+    if output.stdout.is_empty() {
+        bail!("ffmpeg produced no audio");
+    }
+    Ok(output.stdout)
 }
 
 impl MobileSync {
@@ -899,6 +1005,7 @@ impl MobileSync {
             })()),
             "commands" => Reply::Now(self.commands(params, cx)),
             "usage" => Reply::Now(self.usage(params, cx)),
+            "speech" => self.speech(params, cx),
             "editMessage" => Reply::Now(self.edit_message(params, cx)),
             "fork" => Reply::Later(self.fork(params, cx)),
             "rename" => Reply::Now((|| {
@@ -1257,6 +1364,18 @@ impl MobileSync {
         });
         let id = session.read(cx).metadata().id.clone();
         Ok(json!({ "session": id }))
+    }
+
+    fn speech(&mut self, params: Value, cx: &mut Context<Self>) -> Reply {
+        let params: SpeechParams = match parse(params) {
+            Ok(params) => params,
+            Err(error) => return Reply::Now(Err(error)),
+        };
+        let text = params.text.trim().to_string();
+        if text.is_empty() {
+            return Reply::Now(Err(anyhow!("the text is empty")));
+        }
+        Reply::Later(cx.background_spawn(async move { synthesize_speech(&text) }))
     }
 
     fn models(&mut self, params: Value, cx: &mut Context<Self>) -> Result<Value> {

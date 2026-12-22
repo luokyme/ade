@@ -1,8 +1,8 @@
 // Disable command line from opening on release mode
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod reliability;
 mod ade;
+mod reliability;
 
 use anyhow::{Context as _, Result};
 use clap::Parser;
@@ -27,6 +27,11 @@ use project_panel::ProjectPanel;
 use remote::RemoteConnectionOptions;
 use reqwest_client::ReqwestClient;
 
+use ade::{
+    OpenListener, OpenRequest, RawOpenRequest, app_menus, build_window_options,
+    derive_paths_with_position, handle_cli_connection, handle_keymap_file_changes,
+    initialize_workspace, open_paths_with_positions,
+};
 use assets::Assets;
 use node_runtime::{NodeBinaryOptions, NodeRuntime};
 use parking_lot::Mutex;
@@ -51,11 +56,6 @@ use uuid::Uuid;
 use workspace::{
     AppState, MultiWorkspace, SerializedWorkspaceLocation, SessionWorkspace, Toast, WorkspaceDb,
     WorkspaceSettings, WorkspaceStore, notifications::NotificationId, restore_multiworkspace,
-};
-use ade::{
-    OpenListener, OpenRequest, RawOpenRequest, app_menus, build_window_options,
-    derive_paths_with_position, handle_cli_connection, handle_keymap_file_changes,
-    initialize_workspace, open_paths_with_positions,
 };
 
 use crate::ade::{OpenRequestKind, eager_load_active_theme_and_icon_theme};
@@ -220,6 +220,18 @@ fn main() {
     util::prevent_root_execution();
 
     let args = Args::parse();
+
+    if args.agent_host {
+        let Some(socket) = args.agent_host_socket.clone() else {
+            eprintln!("--agent-host-socket is required for --agent-host");
+            process::exit(1);
+        };
+        if let Err(error) = agent_harness::host::run_daemon_blocking(socket) {
+            eprintln!("Agent host failed: {error}");
+            process::exit(1);
+        }
+        return;
+    }
 
     // `ade --askpass` Makes zed operate in nc/netcat mode for use with askpass
     #[cfg(not(target_os = "windows"))]
@@ -1508,6 +1520,14 @@ struct Args {
 
     #[arg(long, hide = true)]
     dump_all_actions: bool,
+
+    /// Runs the background agent host that keeps agent runs alive across app restarts.
+    #[arg(long, hide = true)]
+    agent_host: bool,
+
+    /// Socket the background agent host listens on.
+    #[arg(long, hide = true, value_name = "PATH")]
+    agent_host_socket: Option<PathBuf>,
 
     /// Output current environment variables as JSON to stdout
     #[arg(long, hide = true)]

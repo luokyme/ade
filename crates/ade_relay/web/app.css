@@ -388,15 +388,28 @@ button {
   word-break: break-word;
 }
 
-.entry.user .actions {
+.entry.user .actions,
+.entry.assistant .actions {
   display: flex;
   gap: 10px;
   font-size: 12px;
   color: var(--muted);
 }
 
-.entry.user .actions button {
+.entry.assistant .actions {
+  margin-top: 2px;
+}
+
+.entry.user .actions button,
+.entry.assistant .actions button {
   color: var(--muted);
+}
+
+.entry.assistant .actions button {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  font-size: 12px;
 }
 
 .undelivered {

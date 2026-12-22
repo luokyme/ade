@@ -273,5 +273,13 @@
   "{used} / {total} tokens": "{used} / {total} 个 token",
   "… {count} more lines": "… 还有 {count} 行",
   "Continue a chat from Claude Code, Codex or MiniMax Code…": "继续 Claude Code、Codex 或 MiniMax Code 中的对话…",
-  "Install Claude Code, Codex or MiniMax Code to write commit messages.": "请安装 Claude Code、Codex 或 MiniMax Code 来生成提交消息。"
+  "Install Claude Code, Codex or MiniMax Code to write commit messages.": "请安装 Claude Code、Codex 或 MiniMax Code 来生成提交消息。",
+  "{count} chats running": "{count} 个对话运行中",
+  "{count} unread": "{count} 个未读",
+  "Running chats": "运行中的对话",
+  "Finished, unread": "已完成未读",
+  "No chats running": "没有运行中的或未读的对话",
+  "Show running chats": "查看运行中的对话",
+  "Ade couldn't start the background agent: {error}": "Ade 无法启动后台 agent：{error}",
+  "The connection to the background agent was lost.": "与后台 agent 的连接已断开。"
 }

@@ -139,6 +139,7 @@ dependencies = [
  "ade_actions",
  "ade_env_vars",
  "agent_chat",
+ "agent_harness",
  "anyhow",
  "ashpd",
  "askpass",

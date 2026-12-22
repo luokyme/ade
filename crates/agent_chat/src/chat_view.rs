@@ -10,6 +10,7 @@ mod mermaid;
 mod outline;
 mod persistence;
 mod queue_panel;
+mod running_sessions;
 mod search;
 mod side_pane;
 mod todo_panel;
@@ -3892,7 +3893,7 @@ impl ChatView {
         if self.subagent.is_some() {
             SPACE_LG
         } else {
-            SPACE_LG + FIRST_ROW_BREATHING_ROOM
+            SPACE_LG + FIRST_ROW_BREATHING_ROOM + running_sessions::TOP_CLEARANCE
         }
     }
 
@@ -4041,6 +4042,12 @@ impl Render for ChatView {
             }));
         if is_new_chat {
             let new_chat = self.render_new_chat(window, cx).into_any_element();
+            let new_chat = div()
+                .relative()
+                .size_full()
+                .child(new_chat)
+                .child(self.render_running_sessions(cx))
+                .into_any_element();
             return root
                 .child(self.render_with_side_pane(new_chat, cx))
                 .into_any_element();
@@ -4073,7 +4080,13 @@ impl Render for ChatView {
                         .child(div().pt(px(8.)).child(self.render_footer(cx))),
                 ),
             );
-        root.child(self.render_with_side_pane(chat.into_any_element(), cx))
+        let chat = div()
+            .relative()
+            .size_full()
+            .child(chat)
+            .child(self.render_running_sessions(cx))
+            .into_any_element();
+        root.child(self.render_with_side_pane(chat, cx))
             .into_any_element()
     }
 }

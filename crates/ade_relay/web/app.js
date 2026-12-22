@@ -107,6 +107,313 @@
     return JSON.stringify(left) === JSON.stringify(right);
   }
 
+  // ---------------------------------------------------------------- speech
+
+  const nativeSpeechSupported = "speechSynthesis" in window && typeof SpeechSynthesisUtterance !== "undefined";
+  // Browsers without Web Speech (notably Android WebViews) play audio synthesized by Ade on the computer.
+  const speechSupported = nativeSpeechSupported || typeof Audio !== "undefined";
+  const SPEECH_MAX_CHARS = 80;
+  const speechQueue = [];
+  const speechAudioCache = new Map();
+  let speechVoices = [];
+  let speechActive = false;
+  let speechUtterance = null;
+  let speechAudioElement = null;
+  let silentAudioCacheUrl = null;
+  let speechGeneration = 0;
+  let speechBlockedNotified = false;
+
+  function refreshSpeechVoices() {
+    if (!nativeSpeechSupported) return;
+    try {
+      speechVoices = window.speechSynthesis.getVoices() || [];
+    } catch (error) {
+      speechVoices = [];
+    }
+  }
+
+  if (nativeSpeechSupported) {
+    refreshSpeechVoices();
+    if (typeof window.speechSynthesis.addEventListener === "function") {
+      window.speechSynthesis.addEventListener("voiceschanged", refreshSpeechVoices);
+    }
+  }
+
+  function silentAudioUrl() {
+    if (silentAudioCacheUrl) return silentAudioCacheUrl;
+    const buffer = new ArrayBuffer(46);
+    const view = new DataView(buffer);
+    const write = (offset, text) => {
+      for (let index = 0; index < text.length; index += 1) {
+        view.setUint8(offset + index, text.charCodeAt(index));
+      }
+    };
+    write(0, "RIFF");
+    view.setUint32(4, 38, true);
+    write(8, "WAVE");
+    write(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, 8000, true);
+    view.setUint32(28, 16000, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    write(36, "data");
+    view.setUint32(40, 2, true);
+    view.setInt16(44, 0, true);
+    silentAudioCacheUrl = URL.createObjectURL(new Blob([buffer], { type: "audio/wav" }));
+    return silentAudioCacheUrl;
+  }
+
+  let speechUnlocked = false;
+  function unlockSpeech() {
+    if (speechUnlocked || !speechSupported) return;
+    speechUnlocked = true;
+    if (nativeSpeechSupported) {
+      refreshSpeechVoices();
+      try {
+        const utterance = new SpeechSynthesisUtterance("。");
+        utterance.lang = "zh-CN";
+        utterance.volume = 0;
+        window.speechSynthesis.speak(utterance);
+      } catch (error) {
+        // On browsers that block synthesis before a gesture, this probe is best-effort.
+      }
+      return;
+    }
+    try {
+      if (!speechAudioElement) speechAudioElement = new Audio();
+      speechAudioElement.src = silentAudioUrl();
+      const started = speechAudioElement.play();
+      if (started && typeof started.then === "function") {
+        started.then(
+          () => {
+            if (speechAudioElement) speechAudioElement.pause();
+          },
+          () => {},
+        );
+      }
+    } catch (error) {
+      // Reusing the same audio element keeps later playback allowed after this gesture.
+    }
+  }
+  window.addEventListener("pointerdown", unlockSpeech, { once: true, capture: true });
+  window.addEventListener("keydown", unlockSpeech, { once: true, capture: true });
+
+  function pickSpeechVoice() {
+    if (!speechVoices.length) refreshSpeechVoices();
+    return (
+      speechVoices.find((voice) => /^zh[-_]CN/i.test(voice.lang)) ||
+      speechVoices.find((voice) => /^zh/i.test(voice.lang)) ||
+      speechVoices.find((voice) => voice.default) ||
+      null
+    );
+  }
+
+  function markdownForSpeech(source) {
+    let text = String(source || "");
+    text = text.replace(/```[\s\S]*?```/g, " 代码块。 ");
+    text = text.replace(/~~~[\s\S]*?~~~/g, " 代码块。 ");
+    text = text.replace(/`([^`]+)`/g, "$1");
+    text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
+    text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
+    text = text.replace(/<[^>]+>/g, " ");
+    text = text.replace(/^\s{0,3}(?:#{1,6}|>)\s*/gm, "");
+    text = text.replace(/^\s{0,3}(?:[-*+]|\d+\.)\s+/gm, "");
+    text = text.replace(/^\s*\|?(?:\s*:?-+:?\s*\|)+\s*$/gm, " ");
+    text = text.replace(/\|/g, " ");
+    text = text.replace(/[*_~]{1,3}/g, "");
+    text = text.replace(/^\s*(?:-{3,}|\*{3,})\s*$/gm, " ");
+    return text.replace(/\s+/g, " ").trim();
+  }
+
+  function splitSpeechText(text) {
+    const chunks = [];
+    let rest = String(text || "").trim();
+    while (rest.length > SPEECH_MAX_CHARS) {
+      let cut = -1;
+      for (const mark of ["。", "！", "？", "；", ".", "!", "?", ";", "，", ","]) {
+        const index = rest.lastIndexOf(mark, SPEECH_MAX_CHARS);
+        if (index >= SPEECH_MAX_CHARS * 0.4) {
+          cut = index + 1;
+          break;
+        }
+      }
+      if (cut <= 0) {
+        cut = rest.lastIndexOf(" ", SPEECH_MAX_CHARS);
+        if (cut < SPEECH_MAX_CHARS * 0.4) cut = SPEECH_MAX_CHARS;
+      }
+      chunks.push(rest.slice(0, cut).trim());
+      rest = rest.slice(cut).trim();
+    }
+    if (rest) chunks.push(rest);
+    return chunks.filter(Boolean);
+  }
+
+  function stopSpeech() {
+    speechQueue.length = 0;
+    speechGeneration += 1;
+    speechActive = false;
+    speechUtterance = null;
+    if (speechAudioElement) {
+      speechAudioElement.onended = null;
+      speechAudioElement.onerror = null;
+      try {
+        speechAudioElement.pause();
+      } catch (error) {
+        // Ignore a browser that rejects pausing an unloaded element.
+      }
+    }
+    if (!nativeSpeechSupported) return;
+    try {
+      window.speechSynthesis.cancel();
+    } catch (error) {
+      // Speech is best-effort; some browsers reject cancel while idle.
+    }
+  }
+
+  function finishSpeechAudio(generation, failure) {
+    if (generation !== speechGeneration) return;
+    speechActive = false;
+    if (failure) {
+      speechQueue.length = 0;
+      if (!speechBlockedNotified) {
+        speechBlockedNotified = true;
+        toast(failure);
+      }
+      return;
+    }
+    pumpSpeech();
+  }
+
+  function playSpeechAudio(url, generation) {
+    if (!speechAudioElement) speechAudioElement = new Audio();
+    const audio = speechAudioElement;
+    audio.onended = null;
+    audio.onerror = null;
+    try {
+      audio.pause();
+    } catch (error) {
+      // Ignore a browser that rejects pausing before a source is attached.
+    }
+    audio.src = url;
+    let done = false;
+    const finish = (failure) => {
+      if (done) return;
+      done = true;
+      finishSpeechAudio(generation, failure);
+    };
+    audio.onended = () => finish();
+    audio.onerror = () => finish("语音音频播放失败");
+    try {
+      audio.currentTime = 0;
+      const started = audio.play();
+      if (started && typeof started.catch === "function") {
+        started.catch((error) =>
+          finish(
+            error && error.name === "NotAllowedError"
+              ? "请轻触页面后再试一次语音播报"
+              : `语音播报失败：${errorText(error)}`,
+          ),
+        );
+      }
+    } catch (error) {
+      finish(`语音播报失败：${errorText(error)}`);
+    }
+  }
+
+  function pumpAudioSpeech(text) {
+    const generation = speechGeneration;
+    speechActive = true;
+    const cached = speechAudioCache.get(text);
+    if (cached) {
+      playSpeechAudio(cached, generation);
+      return;
+    }
+    request("speech", { text })
+      .then((result) => {
+        if (generation !== speechGeneration) return;
+        if (!result || typeof result.data !== "string") throw new Error("没有返回语音数据");
+        const binary = atob(result.data);
+        const bytes = new Uint8Array(binary.length);
+        for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+        const blob = new Blob([bytes], { type: result.type || "audio/wav" });
+        const url = URL.createObjectURL(blob);
+        speechAudioCache.set(text, url);
+        if (speechAudioCache.size > 48) {
+          const oldest = speechAudioCache.keys().next().value;
+          const oldUrl = speechAudioCache.get(oldest);
+          speechAudioCache.delete(oldest);
+          if (oldUrl !== url) URL.revokeObjectURL(oldUrl);
+        }
+        playSpeechAudio(url, generation);
+      })
+      .catch((error) => {
+        if (generation !== speechGeneration) return;
+        finishSpeechAudio(generation, `语音播报失败：${errorText(error)}`);
+      });
+  }
+
+  function pumpSpeech() {
+    if (!speechSupported || speechActive || !speechQueue.length) return;
+    const text = speechQueue.shift();
+    if (!nativeSpeechSupported) {
+      pumpAudioSpeech(text);
+      return;
+    }
+    const generation = speechGeneration;
+    const utterance = new SpeechSynthesisUtterance(text);
+    speechUtterance = utterance;
+    utterance.lang = "zh-CN";
+    utterance.rate = 1;
+    const voice = pickSpeechVoice();
+    if (voice) utterance.voice = voice;
+    speechActive = true;
+    const finish = () => {
+      if (generation !== speechGeneration) return;
+      speechUtterance = null;
+      speechActive = false;
+      pumpSpeech();
+    };
+    utterance.onend = finish;
+    utterance.onerror = (event) => {
+      if (generation !== speechGeneration) return;
+      speechUtterance = null;
+      speechActive = false;
+      if (event && event.error === "not-allowed" && !speechBlockedNotified) {
+        speechBlockedNotified = true;
+        toast("语音播报被浏览器拦截，请先轻触页面");
+      }
+      pumpSpeech();
+    };
+    try {
+      window.speechSynthesis.speak(utterance);
+      if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+    } catch (error) {
+      speechActive = false;
+      speechQueue.length = 0;
+    }
+  }
+
+  function speakText(text, interrupt) {
+    if (!speechSupported) return false;
+    const chunks = splitSpeechText(text);
+    if (!chunks.length) return false;
+    if (interrupt) stopSpeech();
+    speechQueue.push(...chunks);
+    pumpSpeech();
+    return true;
+  }
+
+  function speakMarkdown(text, interrupt) {
+    return speakText(markdownForSpeech(text), interrupt);
+  }
+
+  function speakPlain(text, interrupt) {
+    return speakText(text, interrupt);
+  }
+
   function sheet(build) {
     const overlay = h("div", { class: "overlay" });
     const panel = h("div", { class: "sheet" }, h("div", { class: "grip" }));
@@ -190,7 +497,16 @@
     const key = chatKey(session, subagent);
     let chat = app.chats.get(key);
     if (!chat) {
-      chat = { session, subagent, entries: [], state: null, open: new Set(), answers: new Map() };
+      chat = {
+        session,
+        subagent,
+        entries: [],
+        state: null,
+        open: new Set(),
+        answers: new Map(),
+        spoken: new Map(),
+        speechTimer: null,
+      };
       app.chats.set(key, chat);
     }
     return chat;
@@ -340,7 +656,11 @@
 
   // Phones drop sockets in the background without telling the page.
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState !== "visible" || !pairing) return;
+    if (document.visibilityState !== "visible") {
+      stopSpeech();
+      return;
+    }
+    if (!pairing) return;
     if (!socket) {
       backoff = 1000;
       connect();
@@ -378,6 +698,7 @@
   function leaveView() {
     const view = app.view;
     if (view.name === "chat") {
+      stopSpeech();
       saveComposerDraft();
       notify("close", { session: view.session, subagent: view.subagent || null });
     }
@@ -1043,11 +1364,57 @@
     ui.title.textContent = (state && state.title) || (listed && listed.title) || "对话";
   }
 
+  function speechAllowedInChat(chat) {
+    return (
+      speechSupported &&
+      document.visibilityState === "visible" &&
+      isCurrent(chat) &&
+      !(chat.state && chat.state.deleted)
+    );
+  }
+
+  function resetSpokenBaseline(chat) {
+    chat.spoken = new Map();
+    const working = !!(chat.state && chat.state.working);
+    chat.entries.forEach((entry, index) => {
+      if (entry.type !== "assistant") return;
+      const streaming = working && index === chat.entries.length - 1;
+      if (!streaming) chat.spoken.set(index, entry.text || "");
+    });
+  }
+
+  function scheduleSpeechCheck(chat) {
+    if (!speechSupported) return;
+    if (chat.speechTimer) clearTimeout(chat.speechTimer);
+    chat.speechTimer = setTimeout(() => {
+      chat.speechTimer = null;
+      checkAssistantSpeech(chat);
+    }, 120);
+  }
+
+  function checkAssistantSpeech(chat) {
+    if (!chat.entries.length) return;
+    const working = !!(chat.state && chat.state.working);
+    for (let index = 0; index < chat.entries.length; index += 1) {
+      const entry = chat.entries[index];
+      if (entry.type !== "assistant") continue;
+      const finalized = index < chat.entries.length - 1 || !working;
+      if (!finalized) continue;
+      const text = entry.text || "";
+      if (chat.spoken.get(index) === text) continue;
+      chat.spoken.set(index, text);
+      if (!speechAllowedInChat(chat)) continue;
+      speakMarkdown(text, false);
+    }
+  }
+
   function applyEntries(message) {
     const chat = chatData(message.session, message.subagent);
     const from = Math.min(message.from, chat.entries.length);
     chat.entries.length = from;
     chat.entries.push(...message.entries);
+    if (from === 0) resetSpokenBaseline(chat);
+    else scheduleSpeechCheck(chat);
     if (isCurrent(chat)) {
       const follow = nearBottom();
       renderEntriesFrom(chat, from);
@@ -1062,6 +1429,7 @@
     const chat = chatData(message.session, message.subagent);
     const previous = chat.state;
     chat.state = message.state;
+    scheduleSpeechCheck(chat);
     if (!message.subagent && message.state.deleted && app.view.name === "chat" && app.view.session === message.session) {
       toast("这个对话已被删除");
       navigate({ name: "home", tab: "projects" }, true);
@@ -1123,7 +1491,7 @@
       case "user":
         return renderUser(chat, entry, index);
       case "assistant":
-        return h("div", { class: "entry assistant markdown", html: md.render(entry.text) });
+        return renderAssistant(entry);
       case "thinking":
         return renderThinking(chat, entry, index);
       case "tool":
@@ -1139,6 +1507,33 @@
       default:
         return h("div");
     }
+  }
+
+  function renderAssistant(entry) {
+    const node = h("div", { class: "entry assistant" });
+    node.append(h("div", { class: "markdown", html: md.render(entry.text) }));
+    if (markdownForSpeech(entry.text)) {
+      node.append(
+        h(
+          "div",
+          { class: "actions" },
+          h("button", {
+            text: "🔊 再读一遍",
+            on: {
+              click: () => {
+                if (!speechSupported) {
+                  toast("当前浏览器不支持语音播报");
+                  return;
+                }
+                speechBlockedNotified = false;
+                speakMarkdown(entry.text, true);
+              },
+            },
+          }),
+        ),
+      );
+    }
+    return node;
   }
 
   function renderUser(chat, entry, index) {
@@ -2034,10 +2429,23 @@
 
   // ---------------------------------------------------------------- notifications
 
+  function scheduleNotificationSpeech(message) {
+    if (!speechSupported) return;
+    // Ade sends the finished notify before the 60ms entry flush; delay so a just-finished reply is spoken first.
+    setTimeout(() => {
+      if (document.visibilityState !== "visible") return;
+      speakPlain(`${message.title}：${message.body}`, false);
+    }, 250);
+  }
+
   function onNotify(message) {
     const open = app.view.name === "chat" && app.view.session === message.session && document.visibilityState === "visible";
-    if (open) return;
+    if (open) {
+      scheduleNotificationSpeech(message);
+      return;
+    }
     toast(`${message.title}：${message.body}`, () => navigate({ name: "chat", session: message.session }));
+    scheduleNotificationSpeech(message);
   }
 
   function base64UrlToBytes(text) {
@@ -2109,7 +2517,10 @@
   // ---------------------------------------------------------------- start
 
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/sw.js").catch(() => {});
+    navigator.serviceWorker
+      .register("/sw.js", { updateViaCache: "none" })
+      .then((registration) => registration.update())
+      .catch(() => {});
     navigator.serviceWorker.addEventListener("message", (event) => {
       if (event.data && event.data.type === "openChat" && event.data.session) {
         navigate({ name: "chat", session: event.data.session });

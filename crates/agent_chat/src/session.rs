@@ -1,3 +1,7 @@
+use agent_harness::host::{
+    BackgroundTaskState, HostAttachment, HostCheckpoint, HostClient, HostControl, HostItem,
+    HostNotice, HostRun, JobEvent, JobState, PendingQuestionInfo,
+};
 use agent_harness::{
     AcpHarness, AgentEvent, CancellationToken, ClaudeHarness, CodexHarness, DoneStatus,
     ExternalSession, Harness, HarnessId, Model, OpencodeHarness, PermissionMode, ReasoningLevel,
@@ -511,6 +515,8 @@ enum SavedTranscript {
         queue: Vec<SavedPrompt>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         async_questions: Vec<Vec<UserInputQuestion>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_checkpoint: Option<HostCheckpoint>,
     },
 }
 
@@ -666,6 +672,8 @@ struct EncodedTranscript {
     subagents: Vec<EncodedSubagent>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     queue: Vec<SavedPrompt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_checkpoint: Option<HostCheckpoint>,
 }
 
 #[derive(Serialize)]
@@ -1128,6 +1136,11 @@ enum RunInput {
         questions: Vec<UserInputQuestion>,
         responder: tokio::sync::oneshot::Sender<Vec<UserInputAnswer>>,
     },
+    HostEvent {
+        run_id: String,
+        seq: u64,
+        item: HostItem,
+    },
     Ended,
 }
 
@@ -1197,6 +1210,9 @@ pub struct AgentSession {
     working_since: Option<Instant>,
     run_failed: bool,
     harness: Arc<dyn Harness>,
+    host: Option<Arc<HostClient>>,
+    host_checkpoint: Option<HostCheckpoint>,
+    host_control: Option<HostControl>,
     restart_on_next_send: bool,
     unsent_settings: bool,
     runs_started: u64,
@@ -1238,19 +1254,24 @@ impl AgentSession {
     fn new(
         directory: Arc<Path>,
         harness: Arc<dyn Harness>,
+        host: Option<Arc<HostClient>>,
         metadata: SessionMetadata,
         saved: SavedTranscript,
         languages: Arc<LanguageRegistry>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (entries, saved_subagents, saved_queue, async_questions) = match saved {
+        let (entries, saved_subagents, saved_queue, async_questions, host_checkpoint) = match saved
+        {
             SavedTranscript::Current {
                 entries,
                 subagents,
                 queue,
                 async_questions,
-            } => (entries, subagents, queue, async_questions),
-            SavedTranscript::EntriesOnly(entries) => (entries, Vec::new(), Vec::new(), Vec::new()),
+                host_checkpoint,
+            } => (entries, subagents, queue, async_questions, host_checkpoint),
+            SavedTranscript::EntriesOnly(entries) => {
+                (entries, Vec::new(), Vec::new(), Vec::new(), None)
+            }
         };
         let transcript = Transcript::load(entries, &languages, cx);
         let subagents = saved_subagents
@@ -1264,11 +1285,25 @@ impl AgentSession {
                 (saved.id, subagent)
             })
             .collect();
+        let queue: Vec<QueuedMessage> = saved_queue
+            .into_iter()
+            .enumerate()
+            .map(|(index, prompt)| QueuedMessage {
+                id: index as u64,
+                prompt: prompt.into(),
+            })
+            .collect();
+        // The mobile web client passes queue IDs through JavaScript numbers, which only
+        // preserve integers up to 2^53 - 1.
+        let next_queue_id = queue.len() as u64;
         Self {
             directory,
             working_since: None,
             run_failed: false,
             harness,
+            host,
+            host_checkpoint,
+            host_control: None,
             restart_on_next_send: false,
             unsent_settings: false,
             runs_started: 0,
@@ -1288,15 +1323,8 @@ impl AgentSession {
             turn_prompts: 0,
             turn_prompt_id: None,
             editable_prompt: None,
-            queue: saved_queue
-                .into_iter()
-                .enumerate()
-                .map(|(index, prompt)| QueuedMessage {
-                    id: index as u64,
-                    prompt: prompt.into(),
-                })
-                .collect(),
-            next_queue_id: u64::MAX / 2,
+            queue,
+            next_queue_id,
             editing_queued: None,
             deleted: false,
             pending_questions: async_questions
@@ -1527,6 +1555,11 @@ impl AgentSession {
             return IdleCheck::Wait(remaining);
         }
         if self.run_is_quiet() {
+            if let Some(control) = self.host_control.take() {
+                if let Err(error) = control.close() {
+                    log::debug!("couldn't close the idle host run: {error}");
+                }
+            }
             self.run = None;
             cx.notify();
         }
@@ -2235,6 +2268,12 @@ impl AgentSession {
             instructions: None,
             extra_dirs: Vec::new(),
         };
+        self.bot_memory = None;
+        let bot_home = crate::bots::bot_home(&self.metadata.cwd);
+        if let Some(host) = self.host.clone() {
+            self.start_host_run(request, bot_home, host, cx);
+            return;
+        }
         let (steering_tx, steering_rx) = tokio::sync::mpsc::channel(32);
         let interrupt = CancellationToken::new();
         let (permission_tx, permission_rx) = tokio::sync::watch::channel(settings.permission);
@@ -2257,8 +2296,6 @@ impl AgentSession {
             stop_task: stop_task_rx,
         };
 
-        self.bot_memory = None;
-        let bot_home = crate::bots::bot_home(&self.metadata.cwd);
         let run = spawn_agent_work(cx, async move {
             let mut request = request;
             let bot_memory = match bot_home {
@@ -2330,6 +2367,368 @@ impl AgentSession {
         cx.notify();
     }
 
+    fn start_host_run(
+        &mut self,
+        request: RunRequest,
+        bot_home: Option<PathBuf>,
+        host: Arc<HostClient>,
+        cx: &mut Context<Self>,
+    ) {
+        let run_number = self.runs_started;
+        let chat_id = self.metadata.id.clone();
+        let harness_id = self.kind().harness_id();
+        let permission = request.permission;
+        let (steering_tx, steering_rx) = tokio::sync::mpsc::channel(32);
+        let interrupt = CancellationToken::new();
+        let loop_interrupt = interrupt.clone();
+        let (permission_tx, permission_rx) = tokio::sync::watch::channel(permission);
+        let (stop_task_tx, stop_task_rx) = tokio::sync::mpsc::unbounded_channel();
+        let start = spawn_agent_work(cx, {
+            let host = Arc::clone(&host);
+            async move {
+                let mut request = request;
+                let bot_memory = match bot_home {
+                    Some(home) => crate::bots::prepare_run(&home, &mut request)
+                        .context("preparing the bot's identity and memory")?,
+                    None => None,
+                };
+                let run = host
+                    .start_run(&chat_id, harness_id, request)
+                    .await
+                    .map_err(anyhow::Error::from)?;
+                anyhow::Ok((run, bot_memory))
+            }
+        });
+        let events = cx.spawn(async move |this, cx| {
+            let (run, bot_memory) = match start.await {
+                Ok(Ok(started)) => started,
+                Ok(Err(error)) => {
+                    this.update(cx, |this, cx| {
+                        this.fail_run(
+                            t!(
+                                "Ade couldn't start the background agent: {error}",
+                                error = format!("{error:#}")
+                            )
+                            .to_string(),
+                            cx,
+                        )
+                    })
+                    .log_err();
+                    return;
+                }
+                Err(error) => {
+                    this.update(cx, |this, cx| this.fail_run(error.to_string(), cx))
+                        .log_err();
+                    return;
+                }
+            };
+            let HostRun {
+                run_id,
+                notices,
+                control,
+            } = run;
+            let installed = this.update(cx, |this, cx| {
+                if this.deleted {
+                    return false;
+                }
+                this.bot_memory = bot_memory;
+                this.host_checkpoint = Some(HostCheckpoint {
+                    run_id: run_id.clone(),
+                    seq: 0,
+                });
+                this.host_control = Some(control.clone());
+                this.save_entries_soon(cx);
+                true
+            });
+            if !installed.unwrap_or(false) {
+                if let Err(error) = control.cancel() {
+                    log::debug!("couldn't cancel the orphaned host run: {error}");
+                }
+                return;
+            }
+            drive_host_run(
+                this,
+                cx,
+                run_id,
+                run_number,
+                notices,
+                control,
+                steering_rx,
+                loop_interrupt,
+                permission_rx,
+                stop_task_rx,
+                Vec::new(),
+                Vec::new(),
+            )
+            .await;
+        });
+        self.run = Some(ActiveRun {
+            steering: steering_tx,
+            interrupt,
+            stopping_turn: false,
+            stop_acknowledged: None,
+            stop_timeout: None,
+            permission: permission_tx,
+            stop_task: stop_task_tx,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    fn host_question_input(
+        &mut self,
+        request_id: String,
+        questions: Vec<UserInputQuestion>,
+        control: &HostControl,
+        pending_questions: &mut HashMap<String, CancellationToken>,
+        cx: &mut Context<Self>,
+    ) -> Option<RunInput> {
+        let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
+        let withdraw = CancellationToken::new();
+        pending_questions.insert(request_id.clone(), withdraw.clone());
+        let control = control.clone();
+        let answer_request_id = request_id;
+        cx.background_spawn(async move {
+            tokio::select! {
+                answers = answer_rx => {
+                    if let Ok(answers) = answers {
+                        if let Err(error) = control.answer(&answer_request_id, answers) {
+                            log::warn!("couldn't answer the background agent's question: {error}");
+                        }
+                    }
+                }
+                _ = withdraw.cancelled() => {}
+            }
+        })
+        .detach();
+        Some(RunInput::Question {
+            questions,
+            responder: answer_tx,
+        })
+    }
+
+    fn host_notice_inputs(
+        &mut self,
+        notices: Vec<HostNotice>,
+        run_id: &str,
+        control: &HostControl,
+        pending_questions: &mut HashMap<String, CancellationToken>,
+        cx: &mut Context<Self>,
+    ) -> Vec<RunInput> {
+        let mut inputs = Vec::with_capacity(notices.len());
+        for notice in notices {
+            match notice {
+                HostNotice::Event {
+                    run_id: notice_run,
+                    seq,
+                    item,
+                } if notice_run == run_id => {
+                    inputs.push(RunInput::HostEvent {
+                        run_id: notice_run,
+                        seq,
+                        item,
+                    });
+                }
+                HostNotice::Ended { run_id: notice_run } if notice_run == run_id => {
+                    inputs.push(RunInput::Ended);
+                }
+                HostNotice::Question {
+                    run_id: notice_run,
+                    request_id,
+                    questions,
+                } if notice_run == run_id => {
+                    if let Some(input) = self.host_question_input(
+                        request_id,
+                        questions,
+                        control,
+                        pending_questions,
+                        cx,
+                    ) {
+                        inputs.push(input);
+                    }
+                }
+                HostNotice::QuestionWithdrawn {
+                    run_id: notice_run,
+                    request_id,
+                } if notice_run == run_id => {
+                    if let Some(token) = pending_questions.remove(&request_id) {
+                        token.cancel();
+                    }
+                }
+                _ => {}
+            }
+        }
+        inputs
+    }
+
+    fn apply_host_event(
+        &mut self,
+        run_id: String,
+        seq: u64,
+        item: HostItem,
+        cx: &mut Context<Self>,
+    ) {
+        let matches = self
+            .host_checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| checkpoint.run_id == run_id && seq > checkpoint.seq);
+        if !matches {
+            return;
+        }
+        match item {
+            HostItem::Event { event } => self.apply_event(event, cx),
+            HostItem::Error { message } => self.push_notice(message, true, cx),
+            HostItem::WorkingSet { working } => {
+                if working {
+                    self.resume_working();
+                } else {
+                    self.working = false;
+                    self.working_since = None;
+                }
+                self.active_at = Instant::now();
+                cx.notify();
+            }
+        }
+        if let Some(checkpoint) = self.host_checkpoint.as_mut() {
+            if checkpoint.run_id == run_id {
+                checkpoint.seq = checkpoint.seq.max(seq);
+            }
+        }
+    }
+
+    fn apply_host_state(&mut self, state: JobState, cx: &mut Context<Self>) {
+        self.working = state.working;
+        if state.working {
+            if self.working_since.is_none() {
+                self.working_since = Some(Instant::now());
+            }
+            self.editable_prompt = None;
+        } else {
+            self.working_since = None;
+        }
+        self.compacting = state.compacting;
+        self.background_tasks = state
+            .background_tasks
+            .into_iter()
+            .map(background_task_from_state)
+            .collect();
+        self.known_tasks = state
+            .known_tasks
+            .into_iter()
+            .map(|task| {
+                let task = background_task_from_state(task);
+                (task.task_id.clone(), task)
+            })
+            .collect();
+        cx.notify();
+    }
+
+    pub(crate) fn attach_host(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        if self.run.is_some() || self.deleted {
+            return;
+        }
+        let chat_id = self.metadata.id.clone();
+        let checkpoint = self.host_checkpoint.clone();
+        let probe = spawn_agent_work(cx, {
+            let host = Arc::clone(&host);
+            async move { host.attach(&chat_id, checkpoint).await }
+        });
+        cx.spawn(async move |this, cx| {
+            let attachment = match probe.await {
+                Ok(Ok(Some(attachment))) => attachment,
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => {
+                    log::debug!("no background agent job to attach: {error}");
+                    return;
+                }
+                Err(error) => {
+                    log::warn!("attaching to the background agent host stopped: {error}");
+                    return;
+                }
+            };
+            if let Err(error) = this.update(cx, |this, cx| {
+                this.install_host_attachment(attachment, cx);
+            }) {
+                log::warn!("couldn't install the attached background agent run: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn install_host_attachment(&mut self, attachment: HostAttachment, cx: &mut Context<Self>) {
+        if self.deleted {
+            if let Err(error) = attachment.control.cancel() {
+                log::debug!("couldn't cancel the deleted chat's background agent run: {error}");
+            }
+            return;
+        }
+        if self.run.is_some() {
+            return;
+        }
+        let HostAttachment {
+            job,
+            notices,
+            control,
+        } = attachment;
+        let run_id = job.run_id.clone();
+        let run_number = self.runs_started;
+        self.host_control = Some(control.clone());
+        self.host_checkpoint = Some(HostCheckpoint {
+            run_id: run_id.clone(),
+            seq: job.state_seq,
+        });
+        self.apply_host_state(job.state, cx);
+        if job.ended {
+            for event in job.events {
+                self.apply_host_event(run_id.clone(), event.seq, event.item, cx);
+            }
+            if self.runs_started == run_number {
+                self.run_ended(cx);
+            }
+            self.save_entries_soon(cx);
+            cx.notify();
+            return;
+        }
+        let (steering_tx, steering_rx) = tokio::sync::mpsc::channel(32);
+        let interrupt = CancellationToken::new();
+        let loop_interrupt = interrupt.clone();
+        let (permission_tx, permission_rx) =
+            tokio::sync::watch::channel(self.metadata.settings.permission);
+        let (stop_task_tx, stop_task_rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = cx.spawn(async move |this, cx| {
+            drive_host_run(
+                this,
+                cx,
+                run_id,
+                run_number,
+                notices,
+                control,
+                steering_rx,
+                loop_interrupt,
+                permission_rx,
+                stop_task_rx,
+                job.events,
+                job.pending_questions,
+            )
+            .await;
+        });
+        self.run = Some(ActiveRun {
+            steering: steering_tx,
+            interrupt,
+            stopping_turn: false,
+            stop_acknowledged: None,
+            stop_timeout: None,
+            permission: permission_tx,
+            stop_task: stop_task_tx,
+            _events: events,
+        });
+        self.save_entries_soon(cx);
+        cx.notify();
+    }
+
     fn guard_bot_memory(&mut self, cx: &mut Context<Self>) {
         let Some(guard) = self.bot_memory.clone() else {
             return;
@@ -2382,6 +2781,9 @@ impl AgentSession {
                     })
                     .detach();
                     self.push_question(questions, relay_tx, cx);
+                }
+                RunInput::HostEvent { run_id, seq, item } => {
+                    self.apply_host_event(run_id, seq, item, cx)
                 }
                 RunInput::Ended => return ControlFlow::Break(()),
             }
@@ -2466,6 +2868,12 @@ impl AgentSession {
 
     fn close_for_deletion(&mut self, cx: &mut Context<Self>) -> Vec<Task<()>> {
         self.deleted = true;
+        if let Some(control) = self.host_control.take() {
+            if let Err(error) = control.cancel() {
+                log::debug!("couldn't cancel the deleted chat's host run: {error}");
+            }
+        }
+        self.host_checkpoint = None;
         self.run = None;
         self.pending_entries_save = None;
         self.prompt_after_stop = None;
@@ -2946,6 +3354,7 @@ impl AgentSession {
                 .iter()
                 .map(|queued| (&queued.prompt).into())
                 .collect(),
+            host_checkpoint: self.host_checkpoint.clone(),
         })
     }
 
@@ -2975,6 +3384,7 @@ impl AgentSession {
                 .filter(|pending| pending.responder.is_none())
                 .map(|pending| pending.questions.clone())
                 .collect(),
+            host_checkpoint: self.host_checkpoint.clone(),
         }
     }
 
@@ -3047,16 +3457,27 @@ impl AgentSession {
             serde_json::to_string(&self.saved_transcript(cx)).ok(),
             "an incremental save must write what a full one would"
         );
+        let checkpoint = transcript.host_checkpoint.clone();
+        let control = self.host_control.clone();
         let path = entries_path(&self.directory, &self.metadata.id);
         let previous_write = std::mem::replace(&mut self.save_entries_task, Task::ready(()));
         let unfinished_write = self.unfinished_writes.clone();
         self.save_entries_task = cx.background_spawn(async move {
             let _unfinished_write = unfinished_write;
             previous_write.await;
-            serde_json::to_vec(&transcript)
+            let saved = serde_json::to_vec(&transcript)
                 .map_err(anyhow::Error::from)
-                .and_then(|json| write_atomically(&path, &json))
-                .log_err();
+                .and_then(|json| write_atomically(&path, &json));
+            match saved {
+                Ok(()) => {
+                    if let (Some(control), Some(checkpoint)) = (control, checkpoint) {
+                        if let Err(error) = control.ack(&checkpoint.run_id, checkpoint.seq) {
+                            log::debug!("couldn't acknowledge host events: {error}");
+                        }
+                    }
+                }
+                Err(error) => log::error!("failed to save chat transcript: {error:#}"),
+            }
         });
     }
 
@@ -3238,6 +3659,171 @@ fn shell_env_is_loaded(cx: &App) -> bool {
         .is_none_or(|loaded| loaded.0.peek().is_some())
 }
 
+fn background_task_from_state(task: BackgroundTaskState) -> BackgroundTask {
+    BackgroundTask {
+        task_id: task.task_id,
+        tool_use_id: task.tool_use_id,
+        kind: task.kind,
+        description: task.description,
+        started_at: Instant::now(),
+    }
+}
+
+async fn drive_host_run(
+    this: WeakEntity<AgentSession>,
+    cx: &mut gpui::AsyncApp,
+    run_id: String,
+    run_number: u64,
+    mut notices: tokio::sync::mpsc::UnboundedReceiver<HostNotice>,
+    control: HostControl,
+    mut steering_rx: tokio::sync::mpsc::Receiver<Steer>,
+    interrupt: CancellationToken,
+    permission_rx: tokio::sync::watch::Receiver<PermissionMode>,
+    mut stop_task_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+    initial_events: Vec<JobEvent>,
+    initial_questions: Vec<PendingQuestionInfo>,
+) {
+    let mut pending_questions: HashMap<String, CancellationToken> = HashMap::default();
+    let initial_control = control.clone();
+    let initial_run_id = run_id.clone();
+    let initial = this.update(cx, |this, cx| {
+        let mut inputs = Vec::with_capacity(initial_events.len() + initial_questions.len());
+        for event in initial_events {
+            inputs.push(RunInput::HostEvent {
+                run_id: initial_run_id.clone(),
+                seq: event.seq,
+                item: event.item,
+            });
+        }
+        for pending in initial_questions {
+            if let Some(input) = this.host_question_input(
+                pending.request_id,
+                pending.questions,
+                &initial_control,
+                &mut pending_questions,
+                cx,
+            ) {
+                inputs.push(input);
+            }
+        }
+        this.apply_run_inputs(inputs, cx)
+    });
+    if initial.is_err() {
+        return;
+    }
+    let mut steering_open = true;
+    let mut permission_open = true;
+    let mut permission_watch = permission_rx;
+    let mut permission_events = permission_watch.clone();
+    let mut stop_task_open = true;
+    let mut interrupt_sent = false;
+    let mut stop_requests: futures::stream::FuturesUnordered<
+        futures::future::BoxFuture<'static, (tokio::sync::oneshot::Sender<()>, bool)>,
+    > = futures::stream::FuturesUnordered::new();
+    let mut failed = false;
+    loop {
+        tokio::select! {
+            biased;
+            Some((ack, acknowledged)) = stop_requests.next(), if !stop_requests.is_empty() => {
+                if acknowledged && ack.send(()).is_err() {
+                    log::debug!("nothing waited for the turn stop to land");
+                }
+            }
+            notice = notices.recv() => {
+                let Some(first) = notice else {
+                    failed = true;
+                    break;
+                };
+                let mut batch = Vec::with_capacity(RUN_INPUT_BATCH);
+                batch.push(first);
+                while batch.len() < RUN_INPUT_BATCH {
+                    match notices.try_recv() {
+                        Ok(notice) => batch.push(notice),
+                        Err(_) => break,
+                    }
+                }
+                let flow = this.update(cx, |this, cx| {
+                    let inputs = this.host_notice_inputs(
+                        batch,
+                        &run_id,
+                        &control,
+                        &mut pending_questions,
+                        cx,
+                    );
+                    this.apply_run_inputs(inputs, cx)
+                });
+                match flow {
+                    Ok(ControlFlow::Break(())) => break,
+                    Ok(ControlFlow::Continue(())) => {}
+                    Err(_) => return,
+                }
+            }
+            steer = steering_rx.recv(), if steering_open => {
+                match steer {
+                    Some(Steer::Message(message)) => {
+                        if let Err(error) = control.steer(message) {
+                            log::warn!("couldn't steer the background agent run: {error}");
+                        }
+                    }
+                    Some(Steer::StopTurn(ack)) => {
+                        let control = control.clone();
+                        stop_requests.push(
+                            async move {
+                                let acknowledged = control.stop_turn().await.unwrap_or(false);
+                                (ack, acknowledged)
+                            }
+                            .boxed(),
+                        );
+                    }
+                    None => steering_open = false,
+                }
+            }
+            changed = permission_events.changed(), if permission_open => {
+                match changed {
+                    Ok(()) => {
+                        let mode = *permission_watch.borrow_and_update();
+                        if let Err(error) = control.permission(mode) {
+                            log::warn!("couldn't change the background agent's permission mode: {error}");
+                        }
+                    }
+                    Err(_) => permission_open = false,
+                }
+            }
+            task = stop_task_rx.recv(), if stop_task_open => {
+                match task {
+                    Some(task_id) => {
+                        if let Err(error) = control.stop_task(task_id) {
+                            log::warn!("couldn't stop a background agent task: {error}");
+                        }
+                    }
+                    None => stop_task_open = false,
+                }
+            }
+            _ = interrupt.cancelled(), if !interrupt_sent => {
+                interrupt_sent = true;
+                if let Err(error) = control.interrupt() {
+                    log::warn!("couldn't interrupt the background agent run: {error}");
+                }
+            }
+        }
+    }
+    for token in pending_questions.values() {
+        token.cancel();
+    }
+    let _ = this.update(cx, |this, cx| {
+        if failed {
+            this.push_notice(
+                t!("The connection to the background agent was lost.").to_string(),
+                true,
+                cx,
+            );
+        }
+        if this.runs_started == run_number {
+            this.run_ended(cx);
+        }
+    });
+}
+
 struct GlobalAgentStore(Entity<AgentStore>);
 
 impl Global for GlobalAgentStore {}
@@ -3252,6 +3838,7 @@ pub struct AgentStore {
     released: HashMap<String, WeakEntity<AgentSession>>,
     idle_watch: Option<Task<()>>,
     languages: Arc<LanguageRegistry>,
+    host: Option<Arc<HostClient>>,
     harnesses: HashMap<AgentKind, Arc<dyn Harness>>,
     catalogs: HashMap<AgentKind, ModelCatalog>,
     unlisted_models: HashMap<AgentKind, Vec<String>>,
@@ -3481,6 +4068,13 @@ pub(crate) fn quit_warning(cx: &App) -> Option<String> {
     if !settings.enabled || !settings.confirm_quit_while_working {
         return None;
     }
+    if cx
+        .try_global::<GlobalAgentStore>()
+        .is_some_and(|store| store.0.read(cx).host.is_some())
+    {
+        // Agent runs live in the background host and keep going across a restart.
+        return None;
+    }
     match working_agent_count(cx) {
         0 => None,
         1 => Some(t!("An agent is still working.").to_string()),
@@ -3523,7 +4117,19 @@ impl AgentStore {
             return store.0.clone();
         }
         let directory = paths::data_dir().join("agent_sessions");
-        let store = cx.new(|cx| Self::new(directory.into(), languages, cx));
+        let host: Option<Arc<HostClient>> = {
+            #[cfg(unix)]
+            {
+                Some(Arc::new(HostClient::new(
+                    paths::data_dir().join("agent_host.sock"),
+                )))
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        };
+        let store = cx.new(|cx| Self::new(directory.into(), languages, host, cx));
         cx.set_global(GlobalAgentStore(store.clone()));
         crate::notifications::watch(&store, cx);
         announce_activity_changes(&store, cx);
@@ -3531,7 +4137,12 @@ impl AgentStore {
         store
     }
 
-    fn new(directory: Arc<Path>, languages: Arc<LanguageRegistry>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        directory: Arc<Path>,
+        languages: Arc<LanguageRegistry>,
+        host: Option<Arc<HostClient>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut store = Self {
             directory,
             sessions: Vec::new(),
@@ -3539,6 +4150,7 @@ impl AgentStore {
             released: HashMap::default(),
             idle_watch: None,
             languages,
+            host,
             harnesses: HashMap::default(),
             catalogs: HashMap::default(),
             unlisted_models: HashMap::default(),
@@ -3727,7 +4339,11 @@ impl AgentStore {
                     // A catalog may have named its models before the saved capsules arrived,
                     // so the capsules only learn their names now.
                     for kind in AgentKind::ALL {
-                        if this.catalogs.get(&kind).is_some_and(|catalog| catalog.loaded) {
+                        if this
+                            .catalogs
+                            .get(&kind)
+                            .is_some_and(|catalog| catalog.loaded)
+                        {
                             this.reconcile_models(kind, cx);
                         }
                     }
@@ -3740,12 +4356,64 @@ impl AgentStore {
                         }
                     }
                     this.sort();
+                    this.attach_running_host_jobs(cx);
                     cx.notify();
                 })
                 .log_err();
             }
         });
         self.load_task = Some(load.shared());
+    }
+
+    fn attach_running_host_jobs(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        let list = spawn_agent_work(cx, {
+            let host = Arc::clone(&host);
+            async move { host.list_jobs().await }
+        });
+        cx.spawn(async move |this, cx| {
+            let jobs = match list.await {
+                Ok(Ok(jobs)) => jobs,
+                Ok(Err(error)) => {
+                    log::info!("couldn't list agent host jobs: {error}");
+                    return;
+                }
+                Err(error) => {
+                    log::warn!("listing agent host jobs stopped: {error}");
+                    return;
+                }
+            };
+            for job in jobs {
+                let known = this
+                    .update(cx, |this, _| {
+                        this.sessions
+                            .iter()
+                            .any(|metadata| metadata.id == job.chat_id)
+                    })
+                    .unwrap_or(false);
+                if !known {
+                    continue;
+                }
+                let session = match this.update(cx, |this, cx| this.open_session(&job.chat_id, cx))
+                {
+                    Ok(opening) => match opening.await {
+                        Ok(session) => session,
+                        Err(error) => {
+                            log::warn!(
+                                "couldn't open chat {} to attach its agent host job: {error}",
+                                job.chat_id
+                            );
+                            continue;
+                        }
+                    },
+                    Err(_) => return,
+                };
+                session.update(cx, |session, cx| session.attach_host(cx));
+            }
+        })
+        .detach();
     }
 
     /// Waits for the saved chat list, which may still be loading at startup.
@@ -3858,8 +4526,7 @@ impl AgentStore {
                     &migrated.reasoning_levels,
                 );
                 changed = true;
-                described =
-                    agent_harness::view::selected_catalog_model(&models, Some(&slot.model));
+                described = agent_harness::view::selected_catalog_model(&models, Some(&slot.model));
             }
             if let Some(label) = described.map(|model| model.label.clone()) {
                 if slot.label.as_deref() != Some(label.as_str()) {
@@ -4509,9 +5176,17 @@ impl AgentStore {
         let languages = self.languages.clone();
         let directory = self.directory.clone();
         let harness = self.harness(metadata.kind);
+        let host = self.host.clone();
         let session = cx.new(|cx| {
-            let mut session =
-                AgentSession::new(directory, harness, metadata.clone(), saved, languages, cx);
+            let mut session = AgentSession::new(
+                directory,
+                harness,
+                host,
+                metadata.clone(),
+                saved,
+                languages,
+                cx,
+            );
             session.touch(cx);
             session
         });
@@ -4639,10 +5314,12 @@ impl AgentStore {
         let languages = self.languages.clone();
         let directory = self.directory.clone();
         let harness = self.harness(kind);
+        let host = self.host.clone();
         let session = cx.new(|cx| {
             AgentSession::new(
                 directory,
                 harness,
+                host,
                 metadata.clone(),
                 SavedTranscript::EntriesOnly(Vec::new()),
                 languages,
@@ -4726,10 +5403,12 @@ impl AgentStore {
                 }
                 let languages = this.languages.clone();
                 let harness = this.harness(metadata.kind);
+                let host = this.host.clone();
                 let pending_write = this.metadata_writes.remove(&metadata.id);
                 let session = cx.new(|cx| {
-                    let mut session =
-                        AgentSession::new(directory, harness, metadata, entries, languages, cx);
+                    let mut session = AgentSession::new(
+                        directory, harness, host, metadata, entries, languages, cx,
+                    );
                     if let Some(pending_write) = pending_write {
                         session.save_metadata_task = pending_write;
                     }
@@ -4965,6 +5644,14 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn new_store(directory: &Path, cx: &mut TestAppContext) -> Entity<AgentStore> {
+        new_store_with_host(directory, None, cx)
+    }
+
+    pub(crate) fn new_store_with_host(
+        directory: &Path,
+        host: Option<Arc<HostClient>>,
+        cx: &mut TestAppContext,
+    ) -> Entity<AgentStore> {
         cx.executor().allow_parking();
         // SAFETY: tests in this crate only ever set these variables to the same fixtures.
         unsafe {
@@ -4982,7 +5669,7 @@ pub(crate) mod tests {
             }
         });
         let languages = Arc::new(LanguageRegistry::test(cx.background_executor.clone()));
-        cx.new(|cx| AgentStore::new(directory.into(), languages, cx))
+        cx.new(|cx| AgentStore::new(directory.into(), languages, host, cx))
     }
 
     pub(crate) fn run_until(
@@ -5276,6 +5963,7 @@ pub(crate) mod tests {
                     AgentSession::new(
                         directory.path().into(),
                         harness,
+                        None,
                         metadata,
                         saved,
                         languages,
@@ -5365,6 +6053,7 @@ pub(crate) mod tests {
             AgentSession::new(
                 directory.path().into(),
                 harness,
+                None,
                 metadata,
                 serde_json::from_slice(&saved).expect("restore questions"),
                 languages,
@@ -7254,6 +7943,26 @@ done
     }
 
     #[gpui::test]
+    async fn queue_ids_fit_in_javascript_numbers(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        enqueue(&session, "first", cx);
+        enqueue(&session, "second", cx);
+        session.read_with(cx, |session, _| {
+            for queued in session.queue() {
+                assert!(
+                    queued.id < (1 << 53),
+                    "queue id {} loses precision in JavaScript",
+                    queued.id
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
     async fn retrying_keeps_unrelated_errors(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = new_store(directory.path(), cx);
@@ -7596,8 +8305,12 @@ done
                 cx,
             )
         });
-        store.update(cx, |store, cx| store.reconcile_models(AgentKind::MinimaxCode, cx));
-        let defaults = store.read_with(cx, |store, _| store.defaults.get(&AgentKind::MinimaxCode).cloned());
+        store.update(cx, |store, cx| {
+            store.reconcile_models(AgentKind::MinimaxCode, cx)
+        });
+        let defaults = store.read_with(cx, |store, _| {
+            store.defaults.get(&AgentKind::MinimaxCode).cloned()
+        });
         assert_eq!(
             defaults.and_then(|settings| settings.model),
             Some("minimax/DeepSeek-Flash".into())
@@ -7627,9 +8340,12 @@ done
         session.update(cx, |session, cx| {
             session.pin_settings(|current| *current = settings.clone(), cx);
         });
-        let current = cx.update(|cx| crate::model_picker::current_model_slot(session.read(cx), store.read(cx)));
+        let current = cx
+            .update(|cx| crate::model_picker::current_model_slot(session.read(cx), store.read(cx)));
         assert_eq!(
-            current.as_ref().map(|slot| (slot.model.as_str(), slot.reasoning)),
+            current
+                .as_ref()
+                .map(|slot| (slot.model.as_str(), slot.reasoning)),
             Some(("minimax/DeepSeek-Flash", Some(ReasoningLevel::High)))
         );
         assert_eq!(current, slots.first().cloned());
@@ -7643,7 +8359,8 @@ done
                 cx,
             );
         });
-        let current = cx.update(|cx| crate::model_picker::current_model_slot(session.read(cx), store.read(cx)));
+        let current = cx
+            .update(|cx| crate::model_picker::current_model_slot(session.read(cx), store.read(cx)));
         assert_eq!(
             current.and_then(|slot| slot.reasoning),
             Some(ReasoningLevel::Low),
@@ -8141,7 +8858,7 @@ done
         let loaded: SavedTranscript = serde_json::from_str(&saved).expect("loads");
         assert!(matches!(
             loaded,
-            SavedTranscript::Current { entries, subagents, queue, async_questions }
+            SavedTranscript::Current { entries, subagents, queue, async_questions, .. }
                 if entries.len() == 6 && subagents.len() == 1 && queue.len() == 1 && async_questions.is_empty()
         ));
     }
@@ -8551,5 +9268,136 @@ done
             .await
             .expect("chat reloads");
         assert_eq!(user_texts(&reopened, cx), ["remember me"]);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn background_agent_survives_store_restart_and_answers_questions(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let socket = directory.path().join("agent_host.sock");
+        let host = Arc::new(HostClient::with_spawn(&socket, false));
+        let store = new_store_with_host(directory.path(), Some(host), cx);
+
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let server_socket = socket.clone();
+        let server =
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .expect("tokio runtime");
+                let mut harnesses: std::collections::HashMap<HarnessId, Arc<dyn Harness>> =
+                    std::collections::HashMap::new();
+                harnesses.insert(
+                    HarnessId::ClaudeCode,
+                    agent_harness::harness_for(HarnessId::ClaudeCode),
+                );
+                if let Err(error) = runtime.block_on(
+                    agent_harness::host::run_daemon_with_harnesses(server_socket, harnesses, stop),
+                ) {
+                    panic!("test agent host failed: {error}");
+                }
+            });
+        run_until(cx, |_| socket.exists());
+
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        session.update(cx, |session, cx| {
+            session.update_settings(|settings| settings.permission = PermissionMode::Auto, cx);
+            session.send_message("scenario:askuser", cx)
+        });
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, _| {
+                session
+                    .pending_questions()
+                    .first()
+                    .is_some_and(|pending| pending.is_permission())
+            })
+        });
+        let permission_id = session.read_with(cx, |session, _| {
+            session
+                .pending_questions()
+                .first()
+                .expect("permission question")
+                .id()
+                .to_string()
+        });
+        session.update(cx, |session, cx| {
+            session.answer_permission(&permission_id, true, cx)
+        });
+        run_until(cx, |cx| {
+            session.read_with(cx, |session, _| {
+                session
+                    .pending_questions()
+                    .first()
+                    .is_some_and(|pending| !pending.is_permission())
+            })
+        });
+        let id = session_id(&session, cx);
+        session.update(cx, |session, cx| session.save_entries_soon(cx));
+        let saving = store.update(cx, |store, cx| store.finish_saving(cx));
+        saving.await;
+        drop(session);
+        drop(store);
+        cx.run_until_parked();
+
+        let reopened_store = new_store_with_host(
+            directory.path(),
+            Some(Arc::new(HostClient::with_spawn(&socket, false))),
+            cx,
+        );
+        reopened_store.update(cx, |store, cx| store.load_saved_chats(cx));
+        run_until(cx, |cx| {
+            reopened_store.read_with(cx, |store, _| {
+                store.sessions.iter().any(|metadata| metadata.id == id)
+            })
+        });
+        let reopened = reopened_store
+            .update(cx, |store, cx| store.open_session(&id, cx))
+            .await
+            .expect("chat reopens");
+        run_until(cx, |cx| {
+            reopened.read_with(cx, |session, _| {
+                !session.pending_questions().is_empty() && session.is_working()
+            })
+        });
+        assert_eq!(user_texts(&reopened, cx), ["scenario:askuser"]);
+        let (question_id, answers) = reopened.read_with(cx, |session, _| {
+            let pending = session
+                .pending_questions()
+                .first()
+                .expect("restored question");
+            assert!(!pending.is_permission());
+            let answers = pending
+                .questions
+                .iter()
+                .map(|question| UserInputAnswer {
+                    question_id: question.id.clone(),
+                    labels: vec!["B".into()],
+                })
+                .collect::<Vec<_>>();
+            (pending.id().to_string(), answers)
+        });
+        reopened.update(cx, |session, cx| session.answer(&question_id, answers, cx));
+        run_until(cx, |cx| {
+            reopened.read_with(cx, |session, _| !session.is_working())
+        });
+        reopened.read_with(cx, |session, _| {
+            assert!(session.pending_questions().is_empty());
+            assert!(
+                !session
+                    .entries()
+                    .iter()
+                    .any(|entry| matches!(entry, Entry::Notice { is_error: true, .. })),
+                "the fixture reports an error unless the answer arrives"
+            );
+        });
+
+        shutdown.cancel();
+        server.join().expect("agent host thread");
     }
 }
